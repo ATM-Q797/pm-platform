@@ -17,7 +17,8 @@ from app.database import Base
 # 协议版本常量（H2 握手携带 / H3 能力协商对照）：软件属性随代码升级走，不是现场配置项
 PROTOCOL_VERSION = "1.0"
 
-# 默认端口常量（协议 §九「默认端口 config 常量声明」）：模型/schema/前端共用来源
+# 默认端口常量（协议 §九「默认端口 config 常量声明」）：后端单一来源（模型→schema）。
+# 前端镜像 DEFAULT_SYNC_PORT（api/syncConfig.ts）——跨语言无共享来源，改默认端口需两侧同步（评审终轮#2）
 DEFAULT_PORT = 8080
 
 

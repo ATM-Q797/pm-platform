@@ -53,7 +53,12 @@ export default function SyncConfigTab() {
   }, [load])
 
   const handleSave = async () => {
-    const values = await form.validateFields()
+    let values
+    try {
+      values = await form.validateFields()
+    } catch {
+      return  // 校验失败：antd 已就地显示字段错误（评审终轮#4，避免 unhandled rejection）
+    }
     setSaving(true)
     try {
       const cfg = await updateSyncConfig({

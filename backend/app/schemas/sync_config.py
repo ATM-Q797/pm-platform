@@ -36,7 +36,7 @@ def validate_system_host(v: str) -> str:
     if any(ch.isspace() for ch in v):
         raise ValueError("本机地址不能包含空白字符")
     if any(ch in v for ch in ":/?#@"):
-        raise ValueError("本机地址只填主机名或 IP，不要带端口/路径/查询/凭据分隔符")
+        raise ValueError("本机地址只填主机名或 IPv4（暂不支持 IPv6 字面量）；不要带端口/路径/查询/凭据分隔符")
     return v
 
 

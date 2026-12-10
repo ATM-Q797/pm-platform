@@ -203,3 +203,24 @@ def test_test_connection_legacy_bad_host_gives_readable_reason(client, db_sessio
     body = resp.json()
     assert body["ok"] is False
     assert "不合法" in body["error"]  # 可读原因，且不打出吞端口的错误 URL
+
+
+def test_test_connection_legacy_padded_host_uses_normalized_url(client, db_session, monkeypatch):
+    """评审终轮#1：存量行包边空白 host 用规范化返回值拼 URL，不打带空格畸形 URL。"""
+    from app.models import SyncConfig as SyncConfigRow
+    db_session.add(SyncConfigRow(
+        id=1, system_host=" 127.0.0.1 ", system_port=8080,
+        platform_id="p", system_key="k",
+    ))
+    db_session.commit()
+    seen: dict[str, str] = {}
+
+    def _capture(url, timeout=None):
+        seen["url"] = url
+        return _FakePingResp()
+
+    monkeypatch.setattr(sync_config_router.httpx, "get", _capture)
+    resp = client.post("/api/sync-config/test")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True  # 包边空白不误伤——规范化后正常探活
+    assert seen["url"] == "http://127.0.0.1:8080/ping"  # 规范化值拼 URL

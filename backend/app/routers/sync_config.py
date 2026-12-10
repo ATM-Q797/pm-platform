@@ -96,10 +96,11 @@ def test_connection(
     # 存量行防御（评审补修二轮#1）：入口校验只挡新写入，拼 URL 前对旧行复用同一把尺，
     # 防补修前写入的畸形 host 直拼出吞端口 URL 误导排障
     try:
-        validate_system_host(row.system_host)
+        # 用规范化返回值拼 URL（评审终轮#1）：包边空白的存量 host 不能拼出带空格的畸形 URL
+        host = validate_system_host(row.system_host)
     except ValueError as exc:
         return TestConnectionResult(ok=False, error=f"已存配置的本机地址不合法：{exc}")
-    url = f"http://{row.system_host}:{row.system_port}/ping"
+    url = f"http://{host}:{row.system_port}/ping"
     started = time.perf_counter()
     try:
         resp = httpx.get(url, timeout=_PING_TIMEOUT_SECONDS)
