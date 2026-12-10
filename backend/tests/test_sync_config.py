@@ -1,0 +1,166 @@
+"""P1 数据同步配置 API 定向测试（平台对接 P1 配置登记批）。
+
+验收对照（批档 §2）：
+1. GET/PUT /api/sync-config 权限 403 矩阵（非 admin）
+2. system_key 回显脱敏、留空不改（业务门：不静默清空凭据）
+3. POST /api/sync-config/test 对 mock /ping 返回 protocol_version；连不上给可读原因
+4. 前端表单验证见批档 §5，不在本文件
+"""
+from __future__ import annotations
+
+import app.routers.sync_config as sync_config_router
+import httpx
+
+
+class _FakePingResp:
+    status_code = 200
+
+    def json(self):
+        # 协议 H1 真实形状（docs/平台对接协议.md §二）：status 值是 "alive" 不是 "ok"
+        return {"status": "alive", "protocol_version": "1.0"}
+
+
+class _LegacyOkResp:
+    status_code = 200
+
+    def json(self):
+        return {"status": "ok", "protocol_version": "1.0"}
+
+
+def _put_config(client, **overrides):
+    payload = {
+        "system_host": "127.0.0.1",
+        "system_port": 8765,
+        "platform_id": "pm-01",
+        "system_key": "secret-key-123",
+    }
+    payload.update(overrides)
+    return client.put("/api/sync-config", json=payload)
+
+
+def test_get_config_initial_state(client):
+    resp = client.get("/api/sync-config")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["configured"] is False
+    assert body["has_system_key"] is False
+    assert body["protocol_version"] == "1.0"
+    assert "system_key" not in body  # 永不回明文字段
+
+
+def test_put_then_get_masks_key(client):
+    resp = _put_config(client)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["configured"] is True
+    assert body["has_system_key"] is True
+    assert body["system_host"] == "127.0.0.1"
+    assert "secret-key-123" not in resp.text  # 明文不得出现在回显
+    get_text = client.get("/api/sync-config").text
+    assert "secret-key-123" not in get_text
+    assert client.get("/api/sync-config").json()["has_system_key"] is True
+
+
+def test_put_blank_key_keeps_old(client, db_session):
+    _put_config(client, system_key="old-key-456")
+    resp = _put_config(client, system_host="h2", system_port=9000, platform_id="p2", system_key="")
+    assert resp.status_code == 200
+    assert resp.json()["has_system_key"] is True
+    from app.models import SyncConfig
+    row = db_session.get(SyncConfig, 1)
+    db_session.refresh(row)
+    assert row.system_key == "old-key-456"  # 留空 = 不改（不静默清空凭据）
+    assert row.system_host == "h2"
+    assert row.system_port == 9000
+
+
+def test_put_strips_whitespace(client):
+    _put_config(client, system_host="  host-a  ", platform_id=" pm-01 ", system_key=" k ")
+    body = client.get("/api/sync-config").json()
+    assert body["system_host"] == "host-a"
+    assert body["platform_id"] == "pm-01"
+
+
+def test_port_out_of_range_rejected(client):
+    resp = _put_config(client, system_port=0)
+    assert resp.status_code == 422
+    resp = _put_config(client, system_port=70000)
+    assert resp.status_code == 422
+
+
+def test_host_rejects_scheme_and_whitespace(client):
+    """评审 🟡#2：畸形主机名在入口拒（不靠异常兜底吃掉）。"""
+    resp = _put_config(client, system_host="http://127.0.0.1")
+    assert resp.status_code == 422
+    resp = _put_config(client, system_host="127.0.0.1 8080")
+    assert resp.status_code == 422
+    resp = _put_config(client, system_host="")
+    assert resp.status_code == 422
+
+
+def test_test_connection_requires_host(client):
+    resp = client.post("/api/sync-config/test")
+    assert resp.status_code == 400  # 缺目标是请求错误，不是阴性结果
+    assert "尚未配置" in resp.json()["detail"]
+
+
+def test_test_connection_ok(client, monkeypatch):
+    _put_config(client)
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _FakePingResp())
+    resp = client.post("/api/sync-config/test")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True  # 协议形状 {"status":"alive"} 被接受
+    assert body["protocol_version"] == "1.0"
+    assert body["latency_ms"] is not None
+
+
+def test_test_connection_accepts_protocol_alive(client, monkeypatch):
+    """协议形状响应被接受：H1 契约值是 alive（评审 🔴#1 回归钉）。"""
+    _put_config(client)
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _FakePingResp())
+    assert client.post("/api/sync-config/test").json()["ok"] is True
+
+
+def test_test_connection_compat_ok_also_accepted(client, monkeypatch):
+    """联调期兼容值 ok 也接受（以协议值 alive 为准，不反向锁死）。"""
+    _put_config(client)
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _LegacyOkResp())
+    assert client.post("/api/sync-config/test").json()["ok"] is True
+
+
+def test_test_connection_unreachable_gives_readable_reason(client, monkeypatch):
+    _put_config(client)
+
+    def _refused(url, timeout=None):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(sync_config_router.httpx, "get", _refused)
+    resp = client.post("/api/sync-config/test")
+    assert resp.status_code == 200  # 阴性结果是合法结果，不抛裸异常
+    body = resp.json()
+    assert body["ok"] is False
+    assert "无法连接" in body["error"]
+
+
+def test_non_admin_forbidden(client, db_session):
+    """403 矩阵：viewer/manager/engineer 三类非 admin 均拒（机制同源 require_role(\"admin\")）。"""
+    from app.core.security import hash_password
+    from app.models import User
+    for i, role in enumerate(("viewer", "manager", "engineer")):
+        db_session.add(User(
+            username=f"testuser{i}",
+            name=f"测试{role}",
+            role=role,
+            password_hash=hash_password("testpass"),
+            must_change_password=False,
+        ))
+    db_session.commit()
+    for i, role in enumerate(("viewer", "manager", "engineer")):
+        assert client.post("/api/auth/logout").status_code == 200
+        assert client.post(
+            "/api/auth/login", json={"username": f"testuser{i}", "password": "testpass"}
+        ).status_code == 200
+        assert client.get("/api/sync-config").status_code == 403, role
+        assert _put_config(client).status_code == 403, role
+        assert client.post("/api/sync-config/test").status_code == 403, role

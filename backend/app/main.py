@@ -32,6 +32,7 @@ from app.routers import (
     projects,
     report,
     resources,
+    sync_config,
     team_efficiency,
     templates,
     users,
@@ -87,7 +88,7 @@ async def _no_cache_for_api(request, call_next):
     return response
 
 
-for r in (auth, users, audit, projects, phases, dependencies, resources, templates, imports, exports, dashboard, analysis, report, team_efficiency):
+for r in (auth, users, audit, projects, phases, dependencies, resources, sync_config, templates, imports, exports, dashboard, analysis, report, team_efficiency):
     app.include_router(r.router)
 
 
