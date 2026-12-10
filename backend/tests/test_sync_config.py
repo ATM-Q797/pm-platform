@@ -164,3 +164,42 @@ def test_non_admin_forbidden(client, db_session):
         assert client.get("/api/sync-config").status_code == 403, role
         assert _put_config(client).status_code == 403, role
         assert client.post("/api/sync-config/test").status_code == 403, role
+
+
+def test_host_rejects_url_path_and_port_chars(client):
+    """评审补修#1：主机名含 URL 分隔符在入口拒——防直拼 URL 吞端口误导排障。"""
+    for bad in ("192.168.1.100/extract", "192.168.1.100:9000", "host?a=1", "user@host", "host#x"):
+        resp = _put_config(client, system_host=bad)
+        assert resp.status_code == 422, bad
+
+
+def test_test_connection_protocol_version_non_string_degrades(client, monkeypatch):
+    """评审补修#2：/ping 回非字符串 protocol_version → 降级 None，不裸抛 500。"""
+    class _WeirdResp:
+        status_code = 200
+
+        def json(self):
+            return {"status": "alive", "protocol_version": {"nested": True}}
+
+    _put_config(client)
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _WeirdResp())
+    resp = client.post("/api/sync-config/test")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True  # alive=连通语义不变
+    assert body["protocol_version"] is None  # 类型畸形降级为未知
+
+
+def test_test_connection_legacy_bad_host_gives_readable_reason(client, db_session):
+    """评审补修二轮#1：存量畸形 host（绕过入口校验直写库）拼 URL 前被同款校验拦下。"""
+    from app.models import SyncConfig as SyncConfigRow
+    db_session.add(SyncConfigRow(
+        id=1, system_host="192.168.1.100/extract", system_port=8080,
+        platform_id="p", system_key="k",
+    ))
+    db_session.commit()
+    resp = client.post("/api/sync-config/test")
+    assert resp.status_code == 200  # 阴性结果是合法结果，不裸抛
+    body = resp.json()
+    assert body["ok"] is False
+    assert "不合法" in body["error"]  # 可读原因，且不打出吞端口的错误 URL

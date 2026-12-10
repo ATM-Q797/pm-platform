@@ -23,6 +23,7 @@ from app.schemas.sync_config import (
     SyncConfigOut,
     SyncConfigUpdate,
     TestConnectionResult,
+    validate_system_host,
 )
 
 router = APIRouter(prefix="/api/sync-config", tags=["数据同步配置"])
@@ -92,6 +93,12 @@ def test_connection(
     row = _get_row(db)
     if row is None or not row.system_host:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "尚未配置本机地址，无法测试连接")
+    # 存量行防御（评审补修二轮#1）：入口校验只挡新写入，拼 URL 前对旧行复用同一把尺，
+    # 防补修前写入的畸形 host 直拼出吞端口 URL 误导排障
+    try:
+        validate_system_host(row.system_host)
+    except ValueError as exc:
+        return TestConnectionResult(ok=False, error=f"已存配置的本机地址不合法：{exc}")
     url = f"http://{row.system_host}:{row.system_port}/ping"
     started = time.perf_counter()
     try:
@@ -112,8 +119,10 @@ def test_connection(
     # 协议 H1 响应值为 "alive"（docs/平台对接协议.md §二）；"ok" 为联调期兼容值，以协议值为准
     if not isinstance(body, dict) or body.get("status") not in ("alive", "ok"):
         return TestConnectionResult(ok=False, error=f"/ping 响应异常：{body}")
+    pv = body.get("protocol_version")
     return TestConnectionResult(
         ok=True,
-        protocol_version=body.get("protocol_version"),
+        # 类型畸形降级为未知（评审补修#2）：alive=连通语义不变，不让 pydantic 校验裸抛 500
+        protocol_version=pv if isinstance(pv, str) else None,
         latency_ms=latency_ms,
     )

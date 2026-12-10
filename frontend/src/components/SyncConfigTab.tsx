@@ -7,6 +7,7 @@ import {
   SaveOutlined,
 } from '@ant-design/icons'
 import {
+  DEFAULT_SYNC_PORT,
   getSyncConfig,
   testConnection,
   updateSyncConfig,
@@ -91,7 +92,7 @@ export default function SyncConfigTab() {
         登记本地邮件提取系统（协议「本机」）的地址与平台身份；连接测试走协议 H1 探活（GET /ping）。
         协议版本 {protocolVersion || '—'}（软件常量，随版本升级）。
       </Typography.Paragraph>
-      <Form form={form} layout="vertical" initialValues={{ system_port: 8080 }}>
+      <Form form={form} layout="vertical" initialValues={{ system_port: DEFAULT_SYNC_PORT }}>
         <Form.Item
           name="system_host"
           label="本机地址"

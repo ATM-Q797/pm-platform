@@ -8,18 +8,36 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.models.sync_config import PROTOCOL_VERSION
+from app.models.sync_config import DEFAULT_PORT, PROTOCOL_VERSION
 
 
 class SyncConfigOut(BaseModel):
     """配置回显。system_key 永不回明文，只回是否已设置。"""
     configured: bool = False       # 登记是否齐备（host + platform_id + key 三项均有值）
     system_host: str = ""
-    system_port: int = 8080
+    system_port: int = DEFAULT_PORT
     platform_id: str = ""
     has_system_key: bool = False   # system_key 脱敏回显
     protocol_version: str = PROTOCOL_VERSION  # 单一来源（对照 H3 能力协商）
     updated_at: datetime | None = None
+
+
+def validate_system_host(v: str) -> str:
+    """本机地址校验（入口写入与存量行读取共用，评审补修#1/#二轮1）。
+
+    含 URL 分隔符的值直拼 `http://<host>:<port>/ping` 会吞端口误导排障，
+    因此入口与拼 URL 前两道同一把尺。抛 ValueError 带可读原因。
+    """
+    v = v.strip()
+    if not v:
+        raise ValueError("本机地址不能为空")
+    if "://" in v:
+        raise ValueError("填主机名或 IP，不要带 http:// 等协议前缀")
+    if any(ch.isspace() for ch in v):
+        raise ValueError("本机地址不能包含空白字符")
+    if any(ch in v for ch in ":/?#@"):
+        raise ValueError("本机地址只填主机名或 IP，不要带端口/路径/查询/凭据分隔符")
+    return v
 
 
 class SyncConfigUpdate(BaseModel):
@@ -32,14 +50,7 @@ class SyncConfigUpdate(BaseModel):
     @field_validator("system_host")
     @classmethod
     def _host_must_be_hostname_or_ip(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("本机地址不能为空")
-        if "://" in v:
-            raise ValueError("填主机名或 IP，不要带 http:// 等协议前缀")
-        if any(ch.isspace() for ch in v):
-            raise ValueError("本机地址不能包含空白字符")
-        return v
+        return validate_system_host(v)
 
     @field_validator("platform_id")
     @classmethod

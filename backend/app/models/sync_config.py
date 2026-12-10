@@ -17,6 +17,9 @@ from app.database import Base
 # 协议版本常量（H2 握手携带 / H3 能力协商对照）：软件属性随代码升级走，不是现场配置项
 PROTOCOL_VERSION = "1.0"
 
+# 默认端口常量（协议 §九「默认端口 config 常量声明」）：模型/schema/前端共用来源
+DEFAULT_PORT = 8080
+
 
 class SyncConfig(Base):
     """同步配置（单行，id=1）。首次保存时创建，之后原行更新。"""
@@ -25,7 +28,7 @@ class SyncConfig(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     # 本地邮件提取系统的地址与端口（协议「本机」；平台从这里发 /ping 与同步包）
     system_host: Mapped[str] = mapped_column(String(255), nullable=False, default="")
-    system_port: Mapped[int] = mapped_column(Integer, nullable=False, default=8080)
+    system_port: Mapped[int] = mapped_column(Integer, nullable=False, default=DEFAULT_PORT)
     platform_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     system_key: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     updated_at: Mapped[datetime | None] = mapped_column(

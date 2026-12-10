@@ -1,5 +1,8 @@
 import client from './client'
 
+/** 默认端口常量（评审补修#3：对齐后端 DEFAULT_PORT；协议 §九「默认端口 config 常量声明」） */
+export const DEFAULT_SYNC_PORT = 8080
+
 /** 同步配置回显（system_key 脱敏：只回是否已设，永不回明文） */
 export interface SyncConfig {
   configured: boolean
