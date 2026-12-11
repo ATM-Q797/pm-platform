@@ -13,6 +13,7 @@ import {
   MoonOutlined,
   SunOutlined,
   FormOutlined,
+  DatabaseOutlined,
 } from '@ant-design/icons'
 import ErrorBoundary from './components/ErrorBoundary'
 import LoginPage from './pages/LoginPage'
@@ -32,6 +33,7 @@ const ResourcePage = lazy(() => import('./pages/ResourcePage'))
 const MyTasksPage = lazy(() => import('./pages/MyTasksPage'))
 const SpecialProjectsPage = lazy(() => import('./pages/SpecialProjectsPage'))
 const AdminCenterPage = lazy(() => import('./pages/AdminCenterPage'))
+const ProcessDataPage = lazy(() => import('./pages/ProcessDataPage'))
 
 const { Header, Content } = Layout
 
@@ -119,6 +121,8 @@ export default function App() {
     ? 'resources'
     : location.pathname.startsWith('/admin-center')
     ? 'admin-center'
+    : location.pathname.startsWith('/process-data')
+    ? 'process-data'
     : location.pathname.startsWith('/special-projects')
     ? 'special-projects' // 专项列表/详情（含 /special-projects/:id）都高亮「专项项目」——须在 /projects 判定之前
     : location.pathname.startsWith('/projects')
@@ -154,12 +158,15 @@ export default function App() {
     { key: 'resources', icon: <TeamOutlined />, label: '资源负载' },
     { key: 'admin-center', icon: <AuditOutlined />, label: '审核管理中心' },
     { key: 'report', icon: <FormOutlined />, label: '信息填报' },
+    { key: 'process-data', icon: <DatabaseOutlined />, label: '项目过程数据汇聚' },
   ]
   const navItems = user.role === 'reporter'
     ? ALL_NAV_ITEMS.filter((i) => i.key === 'report' || i.key === 'projects') // 填报 + 列表只读预览（2026-11-23 批，主入口仍填报页）
     : user.role === 'viewer'
     ? ALL_NAV_ITEMS.filter((i) => i.key === 'dashboard' || i.key === 'projects') // 观察者仅见「看板/项目列表」（用户 2026-11-11 权限分级需求 1）
-    : ALL_NAV_ITEMS
+    : user.role === 'admin'
+    ? ALL_NAV_ITEMS // 管理员见全部（含「项目过程数据汇聚」——设计 §一 仅 admin）
+    : ALL_NAV_ITEMS.filter((i) => i.key !== 'process-data') // manager/engineer 不见汇聚版块（用户 2026-12-11 仅 admin 裁定）
 
   // 用户下拉菜单
   const userMenu = {
@@ -207,6 +214,7 @@ export default function App() {
                 else if (key === 'resources') navigate('/resources')
                 else if (key === 'admin-center') navigate('/admin-center')
                 else if (key === 'report') navigate('/report')
+                else if (key === 'process-data') navigate('/process-data')
               }}
               items={navItems}
               style={{ minWidth: 280, background: 'transparent' }}
@@ -285,6 +293,14 @@ export default function App() {
                    : user.role === 'reporter'
                      ? <Navigate to="/report" replace />
                      : <Navigate to="/projects" replace />
+               } />
+               {/* 项目过程数据汇聚（设计 §一）：仅 admin——reporter→/report，其余→/ */}
+               <Route path="/process-data" element={
+                 user.role === 'admin'
+                   ? <ProcessDataPage />
+                   : user.role === 'reporter'
+                     ? <Navigate to="/report" replace />
+                     : <Navigate to="/" replace />
                } />
                {/* 过程审计已归组进资源负载页第 4 Tab（用户 2026-11-13 功能优化）——旧路径重定向，
                    角色守卫由 /resources 统一接管；API 层维持登录可见（审计透明，reporter 由封锁矩阵挡） */}

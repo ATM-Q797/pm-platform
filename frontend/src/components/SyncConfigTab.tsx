@@ -17,7 +17,7 @@ import {
 /**
  * 对接配置（平台对接 P1 配置登记批）：
  * 本地邮件提取系统（协议「本机」）的地址/端口 + platform_id + 预共享 system_key 登记面。
- * 权限：仅 admin（/admin-center 路由守卫同款）；system_key 回显脱敏，留空不改。
+ * 权限：仅 admin（/process-data 路由守卫同款）；system_key 回显脱敏，留空不改。
  * 依据 docs/平台对接协议.md §一 登记 / §二 H1 探活。
  */
 export default function SyncConfigTab() {
