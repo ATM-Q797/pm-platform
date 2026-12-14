@@ -20,6 +20,7 @@ from app.database import get_db
 from app.models import User
 from app.models.sync_config import PROTOCOL_VERSION, SyncConfig
 from app.schemas.sync_config import (
+    HandshakeResult,
     SyncConfigOut,
     SyncConfigUpdate,
     TestConnectionResult,
@@ -126,4 +127,81 @@ def test_connection(
         # 类型畸形降级为未知（评审补修#2）：alive=连通语义不变，不让 pydantic 校验裸抛 500
         protocol_version=pv if isinstance(pv, str) else None,
         latency_ms=latency_ms,
+    )
+
+
+@router.post("/test/handshake", response_model=HandshakeResult)
+def test_handshake(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """握手测试 = 协议 H1→H2 两段链：探活（/ping）→ 身份对齐（/handshake）。
+
+    两段各自呈现（ping_ok / handshake_ok）——诊断时一眼定位卡在哪段；
+    H2 成功回显 pool_version 与增量水位（九步时序的握手段实物）。
+    """
+    row = _get_row(db)
+    if row is None or not row.system_host:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "尚未配置本机地址，无法测试握手")
+    if not row.platform_id or not row.system_key:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "尚未配置 platform_id 或 system_key——握手需要双方向亮身份")
+    try:
+        # 规范化返回值拼 URL（P1 终轮#1 同尺）：包边空白不能拼出畸形 URL
+        host = validate_system_host(row.system_host)
+    except ValueError as exc:
+        return HandshakeResult(ok=False, ping_ok=False, error=f"已存配置的本机地址不合法：{exc}", error_stage="config")
+    base = f"http://{host}:{row.system_port}"
+
+    # ── H1 探活 ──
+    try:
+        resp = httpx.get(f"{base}/ping", timeout=_PING_TIMEOUT_SECONDS)
+    except httpx.TimeoutException:
+        return HandshakeResult(ok=False, ping_ok=False, error=f"H1 探活超时（{base}/ping，{_PING_TIMEOUT_SECONDS:g}s 无响应）", error_stage="ping")
+    except httpx.HTTPError as exc:
+        return HandshakeResult(ok=False, ping_ok=False, error=f"无法连接 {base}：{exc.__class__.__name__}", error_stage="ping")
+    except Exception as exc:  # noqa: BLE001 —— 契约闭合：任何异常回可读原因
+        return HandshakeResult(ok=False, ping_ok=False, error=f"H1 探活异常：{exc.__class__.__name__}: {exc}", error_stage="ping")
+    if resp.status_code != 200:
+        return HandshakeResult(ok=False, ping_ok=False, error=f"{base}/ping 返回 HTTP {resp.status_code}", error_stage="ping")
+    try:
+        ping_body = resp.json()
+    except ValueError:
+        return HandshakeResult(ok=False, ping_ok=False, error=f"{base}/ping 返回非 JSON 内容", error_stage="ping")
+    if not isinstance(ping_body, dict) or ping_body.get("status") not in ("alive", "ok"):
+        return HandshakeResult(ok=False, ping_ok=False, error=f"/ping 响应异常：{ping_body}（协议值 status=alive）", error_stage="ping")
+
+    # ── H2 身份对齐 ──
+    payload = {
+        "platform_id": row.platform_id,
+        "system_key": row.system_key,
+        "protocol_version": PROTOCOL_VERSION,
+        "ts": int(time.time()),  # UTC 秒（协议 §九：本机 ±5min 漂移容忍）
+    }
+    try:
+        resp2 = httpx.post(f"{base}/handshake", json=payload, timeout=_PING_TIMEOUT_SECONDS * 2)
+    except httpx.TimeoutException:
+        return HandshakeResult(ok=False, ping_ok=True, handshake_ok=False, error=f"H2 握手超时（{base}/handshake）", error_stage="handshake")
+    except httpx.HTTPError as exc:
+        return HandshakeResult(ok=False, ping_ok=True, handshake_ok=False, error=f"H2 请求失败：{exc.__class__.__name__}", error_stage="handshake")
+    except Exception as exc:  # noqa: BLE001
+        return HandshakeResult(ok=False, ping_ok=True, handshake_ok=False, error=f"H2 异常：{exc.__class__.__name__}: {exc}", error_stage="handshake")
+    try:
+        hb = resp2.json()
+    except ValueError:
+        return HandshakeResult(ok=False, ping_ok=True, handshake_ok=False, error=f"{base}/handshake 返回非 JSON 内容", error_stage="handshake")
+    if resp2.status_code != 200 or not isinstance(hb, dict) or hb.get("status") != "ok":
+        code = hb.get("code") if isinstance(hb, dict) else None
+        reason = hb.get("reason") if isinstance(hb, dict) else str(hb)[:200]
+        return HandshakeResult(
+            ok=False, ping_ok=True, handshake_ok=False,
+            error=f"H2 身份对齐失败（HTTP {resp2.status_code}{f' · {code}' if code else ''}）：{reason}",
+            error_stage="handshake",
+        )
+    return HandshakeResult(
+        ok=True,
+        ping_ok=True,
+        handshake_ok=True,
+        pool_version=hb.get("pool_version") if isinstance(hb.get("pool_version"), str) else None,
+        watermarks=hb.get("watermarks") if isinstance(hb.get("watermarks"), list) else [],
+        warning=hb.get("warning") if isinstance(hb.get("warning"), str) else None,
     )

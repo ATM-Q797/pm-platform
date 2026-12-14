@@ -4,30 +4,35 @@ import {
   ApiOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
+  LinkOutlined,
   SaveOutlined,
 } from '@ant-design/icons'
 import {
   DEFAULT_SYNC_PORT,
   getSyncConfig,
   testConnection,
+  testHandshake,
   updateSyncConfig,
+  type HandshakeResult,
   type TestConnectionResult,
 } from '../api/syncConfig'
 
 /**
- * 对接配置（平台对接 P1 配置登记批）：
+ * 对接配置（平台对接 P1 配置登记批 + 握手测试扩展）：
  * 本地邮件提取系统（协议「本机」）的地址/端口 + platform_id + 预共享 system_key 登记面。
  * 权限：仅 admin（/process-data 路由守卫同款）；system_key 回显脱敏，留空不改。
- * 依据 docs/平台对接协议.md §一 登记 / §二 H1 探活。
+ * 依据 docs/平台对接协议.md §一 登记 / §二 H1 探活 + H2 身份对齐。
  */
 export default function SyncConfigTab() {
   const [form] = Form.useForm()
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [handshakeTesting, setHandshakeTesting] = useState(false)
   const [hasKey, setHasKey] = useState(false)
   const [protocolVersion, setProtocolVersion] = useState('')
   const [testResult, setTestResult] = useState<TestConnectionResult | null>(null)
+  const [handshakeResult, setHandshakeResult] = useState<HandshakeResult | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -91,11 +96,29 @@ export default function SyncConfigTab() {
     }
   }
 
+  const handleHandshake = async () => {
+    setHandshakeTesting(true)
+    setHandshakeResult(null)
+    try {
+      const result = await testHandshake()
+      setHandshakeResult(result)
+    } catch (e) {
+      // 请求级失败（如未配置地址/凭据 400）——同样展示可读原因
+      setHandshakeResult({
+        ok: false, ping_ok: false, handshake_ok: null,
+        pool_version: null, watermarks: null, warning: null,
+        error: (e as Error).message, error_stage: 'config',
+      })
+    } finally {
+      setHandshakeTesting(false)
+    }
+  }
+
   return (
-    <Card title="数据同步配置" loading={loading} style={{ maxWidth: 640 }}>
+    <Card title="数据同步配置" loading={loading} style={{ maxWidth: 680 }}>
       <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
-        登记本地邮件提取系统（协议「本机」）的地址与平台身份；连接测试走协议 H1 探活（GET /ping）。
-        协议版本 {protocolVersion || '—'}（软件常量，随版本升级）。
+        登记本地邮件提取系统（协议「本机」）的地址与平台身份；连接测试走协议 H1 探活（GET /ping），
+        握手测试走 H1→H2 两段链（探活 → 身份对齐）。协议版本 {protocolVersion || '—'}（软件常量，随版本升级）。
       </Typography.Paragraph>
       <Form form={form} layout="vertical" initialValues={{ system_port: DEFAULT_SYNC_PORT }}>
         <Form.Item
@@ -103,11 +126,12 @@ export default function SyncConfigTab() {
           label="本机地址"
           rules={[{ required: true, message: '请填写本机地址' }]}
         >
-          <Input placeholder="如 192.168.1.100" />
+          <Input placeholder="如 192.168.1.100（本机同机部署填 127.0.0.1）" />
         </Form.Item>
         <Form.Item
           name="system_port"
           label="本机端口"
+          extra="邮件提取系统操作台端口（本机部署默认 8765）"
           rules={[{ required: true, message: '请填写端口' }]}
         >
           <InputNumber min={1} max={65535} style={{ width: '100%' }} />
@@ -115,9 +139,10 @@ export default function SyncConfigTab() {
         <Form.Item
           name="platform_id"
           label="平台标识 platform_id"
+          extra="须与本机登记表一致（登记表：本机 data/anchor_pool/platform_registry.json）"
           rules={[{ required: true, message: '请填写 platform_id' }]}
         >
-          <Input placeholder="握手时随 H2 发送" />
+          <Input placeholder="如 pm-platform-01" />
         </Form.Item>
         <Form.Item
           name="system_key"
@@ -127,16 +152,20 @@ export default function SyncConfigTab() {
           <Input.Password placeholder={hasKey ? '留空保持不变' : '填写预共享密钥'} />
         </Form.Item>
         <Form.Item>
-          <Space>
+          <Space wrap>
             <Button type="primary" icon={<SaveOutlined />} onClick={handleSave} loading={saving}>
               保存配置
             </Button>
             <Button icon={<ApiOutlined />} onClick={handleTest} loading={testing}>
-              连接测试
+              连接测试（H1 探活）
+            </Button>
+            <Button type="primary" ghost icon={<LinkOutlined />} onClick={handleHandshake} loading={handshakeTesting}>
+              握手测试（H1→H2）
             </Button>
           </Space>
         </Form.Item>
       </Form>
+
       {testResult && (
         testResult.ok ? (
           <Alert
@@ -144,14 +173,52 @@ export default function SyncConfigTab() {
             showIcon
             icon={<CheckCircleOutlined />}
             message={`连接成功（协议 ${testResult.protocol_version ?? '未知'}，${testResult.latency_ms ?? '-'} ms）`}
+            style={{ marginBottom: 12 }}
           />
         ) : (
           <Alert
             type="error"
             showIcon
             icon={<CloseCircleOutlined />}
-            message="连接失败"
+            message="连接失败（H1 探活）"
             description={testResult.error ?? '未知原因'}
+            style={{ marginBottom: 12 }}
+          />
+        )
+      )}
+
+      {handshakeResult && (
+        handshakeResult.ok ? (
+          <Alert
+            type="success"
+            showIcon
+            icon={<CheckCircleOutlined />}
+            message="握手成功（H1 探活 ✓ · H2 身份对齐 ✓）"
+            description={
+              <div style={{ whiteSpace: 'pre-wrap' }}>
+                {`锚定池版本 pool_version：${handshakeResult.pool_version ?? '—'}`}
+                {`\n增量水位：${(handshakeResult.watermarks ?? []).length} 个文件夹${
+                  (handshakeResult.watermarks ?? [])
+                    .map((w) => `\n  · ${w.folder}（last_uid=${w.last_uid}，上次同步 ${w.last_sync_at}）`)
+                    .join('')
+                }`}
+                {handshakeResult.warning ? `\n⚠ ${handshakeResult.warning}` : ''}
+              </div>
+            }
+          />
+        ) : (
+          <Alert
+            type="error"
+            showIcon
+            icon={<CloseCircleOutlined />}
+            message={
+              handshakeResult.error_stage === 'ping'
+                ? '握手失败在第 1 段：H1 探活（服务未启动或地址/端口不通）'
+                : handshakeResult.error_stage === 'handshake'
+                ? '握手失败在第 2 段：H2 身份对齐（platform_id / system_key 与本机登记表不一致）'
+                : '握手失败：配置不完整'
+            }
+            description={handshakeResult.error ?? '未知原因'}
           />
         )
       )}

@@ -164,6 +164,7 @@ def test_non_admin_forbidden(client, db_session):
         assert client.get("/api/sync-config").status_code == 403, role
         assert _put_config(client).status_code == 403, role
         assert client.post("/api/sync-config/test").status_code == 403, role
+        assert client.post("/api/sync-config/test/handshake").status_code == 403, role  # 握手测试同门（round1#4）
 
 
 def test_host_rejects_url_path_and_port_chars(client):
@@ -224,3 +225,98 @@ def test_test_connection_legacy_padded_host_uses_normalized_url(client, db_sessi
     assert resp.status_code == 200
     assert resp.json()["ok"] is True  # 包边空白不误伤——规范化后正常探活
     assert seen["url"] == "http://127.0.0.1:8080/ping"  # 规范化值拼 URL
+
+
+# ---------- 握手测试（H1→H2 两段链） ----------
+
+class _FakeHandshakeResp:
+    status_code = 200
+
+    def json(self):
+        return {"status": "ok", "pool_version": "a" * 64, "protocol_version": "1.0",
+                "watermarks": [{"folder": "INBOX", "last_uid": 1, "last_sync_at": "t"}]}
+
+
+class _HandshakeRejectResp:
+    status_code = 401
+
+    def json(self):
+        return {"status": "rejected", "code": "E1001", "reason": "身份不符"}
+
+
+def _cfg_with_creds(client):
+    resp = _put_config(client, platform_id="pm-01", system_key="sk")
+    assert resp.status_code == 200
+
+
+def test_handshake_requires_config(client):
+    resp = client.post("/api/sync-config/test/handshake")
+    assert resp.status_code == 400
+    assert "尚未配置" in resp.json()["detail"]
+
+
+def test_handshake_requires_credentials(client, db_session):
+    from app.models import SyncConfig as SyncConfigRow
+    # 直插库行（PUT 层 min_length=1 拒空凭据——正好覆盖「存库层存在空凭据」的防御分支）
+    db_session.add(SyncConfigRow(id=1, system_host="127.0.0.1", system_port=8080,
+                                 platform_id="", system_key=""))
+    db_session.commit()
+    resp = client.post("/api/sync-config/test/handshake")
+    assert resp.status_code == 400
+    assert "platform_id" in resp.json()["detail"]
+
+
+def test_handshake_full_chain_ok(client, monkeypatch):
+    _cfg_with_creds(client)
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _FakePingResp())
+    monkeypatch.setattr(sync_config_router.httpx, "post", lambda url, json=None, timeout=None: _FakeHandshakeResp())
+    resp = client.post("/api/sync-config/test/handshake")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True and body["ping_ok"] is True and body["handshake_ok"] is True
+    assert body["pool_version"] == "a" * 64
+    assert len(body["watermarks"]) == 1
+
+
+def test_handshake_ping_stage_fail(client, monkeypatch):
+    _cfg_with_creds(client)
+
+    def _refused(url, timeout=None):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(sync_config_router.httpx, "get", _refused)
+    resp = client.post("/api/sync-config/test/handshake")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False and body["ping_ok"] is False
+    assert body["handshake_ok"] is None  # H1 败则 H2 不发
+    assert body["error_stage"] == "ping"
+
+
+def test_handshake_h2_reject_carries_code(client, monkeypatch):
+    _cfg_with_creds(client)
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _FakePingResp())
+    monkeypatch.setattr(sync_config_router.httpx, "post", lambda url, json=None, timeout=None: _HandshakeRejectResp())
+    resp = client.post("/api/sync-config/test/handshake")
+    body = resp.json()
+    assert body["ok"] is False and body["ping_ok"] is True and body["handshake_ok"] is False
+    assert "E1001" in body["error"] and "身份不符" in body["error"]
+    assert body["error_stage"] == "handshake"
+
+
+def test_handshake_sends_ts_for_clock_tolerance(client, monkeypatch):
+    """H2 载荷须带 ts（协议 §九 ±5min 时钟容忍）。"""
+    import time as _time
+    _cfg_with_creds(client)
+    seen_payload: dict = {}
+
+    def _capture_post(url, json=None, timeout=None):
+        seen_payload.update(json or {})
+        return _FakeHandshakeResp()
+
+    monkeypatch.setattr(sync_config_router.httpx, "get", lambda url, timeout=None: _FakePingResp())
+    monkeypatch.setattr(sync_config_router.httpx, "post", _capture_post)
+    client.post("/api/sync-config/test/handshake")
+    assert seen_payload.get("platform_id") == "pm-01"
+    assert seen_payload.get("system_key") == "sk"
+    assert abs(seen_payload.get("ts", 0) - _time.time()) < 60

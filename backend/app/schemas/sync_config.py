@@ -70,3 +70,15 @@ class TestConnectionResult(BaseModel):
     protocol_version: str | None = None
     latency_ms: int | None = None
     error: str | None = None
+
+
+class HandshakeResult(BaseModel):
+    """握手测试结果（协议 H1→H2 两段链）：两段各自呈现，诊断时一眼定位卡在哪段。"""
+    ok: bool                          # 全链通过（H1+H2 均 ok）
+    ping_ok: bool                     # H1 探活
+    handshake_ok: bool | None = None  # H2 身份对齐（H1 败时 None）
+    pool_version: str | None = None   # 本机锚定池版本（H2 回显）
+    watermarks: list[dict] | None = None  # 增量水位（folder/last_uid/last_sync_at）
+    warning: str | None = None        # 时钟漂移等非致命警告
+    error: str | None = None          # 可读失败原因（含 E 码）
+    error_stage: str | None = None    # 失败段：config / ping / handshake

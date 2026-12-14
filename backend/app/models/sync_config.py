@@ -18,8 +18,9 @@ from app.database import Base
 PROTOCOL_VERSION = "1.0"
 
 # 默认端口常量（协议 §九「默认端口 config 常量声明」）：后端单一来源（模型→schema）。
-# 前端镜像 DEFAULT_SYNC_PORT（api/syncConfig.ts）——跨语言无共享来源，改默认端口需两侧同步（评审终轮#2）
-DEFAULT_PORT = 8080
+# 前端镜像 DEFAULT_SYNC_PORT（api/syncConfig.ts）——跨语言无共享来源，改默认端口需两侧同步（评审终轮#2）。
+# 值 = 8765（本机 config.WEB_PORT 实值，round1#2 裁定：默认值对齐实际部署，杜绝「表单预填 8080 保存即握手超时」的陷阱）
+DEFAULT_PORT = 8765
 
 
 class SyncConfig(Base):

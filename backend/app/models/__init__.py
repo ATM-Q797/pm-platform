@@ -15,6 +15,7 @@ from app.models.conflict_override import ConflictOverride
 from app.models.status_snapshot import StatusSnapshot
 from app.models.project_snapshot import ProjectSnapshot
 from app.models.sync_config import SyncConfig
+from app.models.topic_master import TopicMaster
 from app.models.user_favorite import UserFavorite
 
 __all__ = [
@@ -38,4 +39,5 @@ __all__ = [
     "StatusSnapshot",
     "ProjectSnapshot",
     "SyncConfig",
+    "TopicMaster",
 ]
