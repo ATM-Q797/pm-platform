@@ -58,13 +58,23 @@ export default function SyncConfigTab() {
   }, [load])
 
   const handleSave = async () => {
+    setSaving(true)
+    try {
+      if (await saveCurrent()) message.success('配置已保存')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // 先保存表单当前值再测试（用户 2026-12-14 根因修复：两个测试读的都是已保存库值，
+  // 表单填了不点「保存配置」就不生效——“填了没覆盖 admin”即此故；现在测试前自动保存）
+  const saveCurrent = async (): Promise<boolean> => {
     let values
     try {
       values = await form.validateFields()
     } catch {
-      return  // 校验失败：antd 已就地显示字段错误（评审终轮#4，避免 unhandled rejection）
+      return false // 校验失败：antd 已就地显示字段错误
     }
-    setSaving(true)
     try {
       const cfg = await updateSyncConfig({
         system_host: values.system_host,
@@ -74,17 +84,17 @@ export default function SyncConfigTab() {
       })
       setHasKey(cfg.has_system_key)
       form.setFieldValue('system_key', '')
-      message.success('配置已保存')
+      return true
     } catch (e) {
       message.error((e as Error).message)
-    } finally {
-      setSaving(false)
+      return false
     }
   }
 
   const handleTest = async () => {
     setTesting(true)
     setTestResult(null)
+    if (!(await saveCurrent())) { setTesting(false); return }
     try {
       const result = await testConnection()
       setTestResult(result)
@@ -99,9 +109,11 @@ export default function SyncConfigTab() {
   const handleHandshake = async () => {
     setHandshakeTesting(true)
     setHandshakeResult(null)
+    if (!(await saveCurrent())) { setHandshakeTesting(false); return }
     try {
       const result = await testHandshake()
       setHandshakeResult(result)
+      if (result.ok) message.success('握手成功——两侧身份对齐')
     } catch (e) {
       // 请求级失败（如未配置地址/凭据 400）——同样展示可读原因
       setHandshakeResult({
