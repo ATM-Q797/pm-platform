@@ -6,7 +6,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 
 from app.models.sync_config import DEFAULT_PORT
-from app.schemas.sync_config import clean_system_key, validate_system_host
+from app.schemas.sync_config import clean_platform_id, clean_system_key, validate_system_host
 
 
 class SyncEndpointOut(BaseModel):
@@ -41,25 +41,24 @@ class SyncEndpointCreate(BaseModel):
     @field_validator("platform_id")
     @classmethod
     def _pid(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("platform_id 不能为空")
-        if "://" in v or any(ch.isspace() for ch in v):
-            raise ValueError("platform_id 不能含空白字符或 URL 分隔符")
-        return v
+        return clean_platform_id(v)  # 单一来源（round-4 #1）
 
     @field_validator("system_key")
     @classmethod
     def _key(cls, v: str) -> str:
-        return clean_system_key(v)
+        v = clean_system_key(v)
+        if v and len(v) < 8:
+            raise ValueError("system_key 自填值至少 8 位（留空 = 平台生成）")
+        return v
 
 
 class SyncEndpointUpdate(BaseModel):
-    """改地址/备注/启用；key 留空 = 不改（轮换走专用端点，语义不混）。"""
+    """改地址/备注/启用；key 留空 = 不改（轮换走专用端点，语义不混）。
+    remark / enabled 省略 = 不动（None 默认，round-6 #9）——防 PUT 省略字段静默点亮已停用端点。"""
     system_host: str = Field(max_length=255, min_length=1)
     system_port: int = Field(ge=1, le=65535)
-    remark: str = Field(default="", max_length=255)
-    enabled: bool = True
+    remark: str | None = Field(default=None, max_length=255)
+    enabled: bool | None = None
     system_key: str = Field(default="", max_length=255)
 
     @field_validator("system_host")
@@ -70,7 +69,10 @@ class SyncEndpointUpdate(BaseModel):
     @field_validator("system_key")
     @classmethod
     def _key(cls, v: str) -> str:
-        return clean_system_key(v)
+        v = clean_system_key(v)
+        if v and len(v) < 8:
+            raise ValueError("system_key 自填值至少 8 位（留空 = 不改）")
+        return v
 
 
 class SyncEndpointKeyOut(BaseModel):

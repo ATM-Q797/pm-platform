@@ -9,34 +9,31 @@
 
 权限：全部 admin（用户 2026-12-11 裁定）。key 存库明文（出示方必须可读——用户口径①，
 与 LLM 平台验证方哈希存储的本质差异）；回显一律脱敏，明文仅生成/轮换响应出现一次。
-迁移：旧单行 sync_config 首次访问迁入本表首行（_ensure_migrated，幂等）。
+迁移：旧单行 sync_config 首次访问迁入本表首行（services/sync_endpoint_migration.ensure_migrated，幂等）。
 """
 from __future__ import annotations
 
-import logging
 import secrets
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_role
 from app.database import get_db
-from app.models import SyncConfig, SyncEndpoint, User
-from app.schemas.sync_config import clean_system_key
+from app.models import SyncEndpoint, User
 from app.schemas.sync_endpoint import (
     SyncEndpointCreate,
     SyncEndpointKeyOut,
     SyncEndpointOut,
     SyncEndpointUpdate,
 )
+from app.services.sync_endpoint_migration import ensure_migrated
 from app.services.sync_probe import run_handshake_test
 
 router = APIRouter(prefix="/api/sync-endpoints", tags=["对接端点管理"])
-
-
-logger = logging.getLogger(__name__)
 
 
 def _gen_key() -> str:
@@ -50,38 +47,11 @@ def _to_out(row: SyncEndpoint) -> SyncEndpointOut:
         system_host=row.system_host, system_port=row.system_port,
         remark=row.remark, enabled=row.enabled,
         has_system_key=bool(row.system_key),
-        key_tail=("…" + row.system_key[-4:]) if row.system_key else "",
+        # 短 key 全遮蔽（round-5 #6）：不足 8 位的存量 key 不给尾 4 位（否则等于整 key 回显）
+        key_tail=("…" + row.system_key[-4:]) if len(row.system_key) >= 8 else "…",
         created_at=row.created_at, updated_at=row.updated_at,
         last_handshake_at=row.last_handshake_at, last_handshake_ok=row.last_handshake_ok,
     )
-
-
-def _ensure_migrated(db: Session) -> str | None:
-    """旧单行 sync_config → 本表首行（幂等：表空才迁；P1 配置无感过渡）。
-
-    返回迁移受阻原因（None = 无事或已迁）——调用方上浮到用户面（round-3 #2）：
-    挡迁移是对的（坏 key 进 multipart 破坏分片结构），但病根必须可见，
-    不许让用户往「没建过标识」的错误方向排障。
-    """
-    if db.scalar(select(func.count()).select_from(SyncEndpoint)):
-        return None
-    old = db.get(SyncConfig, 1)
-    if old is not None and old.platform_id:
-        try:
-            safe_key = clean_system_key(old.system_key)  # 迁移拷贝同过值域闸（round-2 #1）：挡旧写入面旁路
-        except ValueError as exc:
-            logger.warning("旧配置迁移受阻：%s", exc)
-            return "旧配置迁移受阻：%s——请到「对接配置」新建标识替代旧配置" % exc
-        db.add(SyncEndpoint(
-            platform_id=old.platform_id, system_key=safe_key,
-            system_host=old.system_host, system_port=old.system_port,
-            remark="自单行配置迁移", enabled=True,
-        ))
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-    return None
 
 
 @router.get("", response_model=list[SyncEndpointOut])
@@ -89,7 +59,9 @@ def list_endpoints(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    _ensure_migrated(db)
+    migrate_err = ensure_migrated(db)
+    if migrate_err:
+        raise HTTPException(status_code=400, detail=migrate_err)  # 病根上浮列表面（round-4 #2）
     return [_to_out(r) for r in db.scalars(select(SyncEndpoint).order_by(SyncEndpoint.id))]
 
 
@@ -100,7 +72,7 @@ def create_endpoint(
     user: User = Depends(require_role("admin")),
 ):
     """新建标识。密钥明文**仅此响应一次**（前端弹窗展示+复制，关闭后不再显示）。"""
-    _ensure_migrated(db)
+    ensure_migrated(db)  # 创建即逃逸路径：迁移受阻时新建标识即解锁，理由已在列表面上浮
     code = payload.platform_id.strip()
     dup = db.scalar(select(SyncEndpoint).where(SyncEndpoint.platform_id == code))
     if dup is not None:
@@ -134,8 +106,10 @@ def update_endpoint(
         raise HTTPException(status_code=404, detail=f"端点不存在：{endpoint_id}")
     row.system_host = payload.system_host.strip()
     row.system_port = payload.system_port
-    row.remark = payload.remark.strip()
-    row.enabled = payload.enabled
+    if payload.remark is not None:  # None = 未带该字段 = 不动（round-6 #9）
+        row.remark = payload.remark.strip()
+    if payload.enabled is not None:
+        row.enabled = payload.enabled
     if payload.system_key.strip():
         row.system_key = payload.system_key.strip()
     db.commit()
@@ -185,7 +159,6 @@ def test_handshake(
     if row is None:
         raise HTTPException(status_code=404, detail=f"端点不存在：{endpoint_id}")
     result = run_handshake_test(row.system_host, row.system_port, row.platform_id, row.system_key)
-    from datetime import datetime
     row.last_handshake_at = datetime.now()
     row.last_handshake_ok = bool(result.get("ok"))
     db.commit()

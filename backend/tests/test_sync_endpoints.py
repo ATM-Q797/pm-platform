@@ -155,8 +155,81 @@ def test_sync_send_rejected_pack_shows_failure(client, monkeypatch):
     monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Resp())
     body = client.post("/api/process-data/sync-send", json={}).json()
     assert body["ok"] is False
-    assert "E2001" in body["error"]
+    assert "E2001" in body["error"]  # 有 code 回显 code（原回归，勿删）
     assert body["receipt"]["accepted"] is False
+
+    class _RespNoCode:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "20261214-230000-000002", "accepted": False, "reason": "怪拒",
+                    "added": 0, "updated": 0, "deleted": 0}  # 无 code 字段
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _RespNoCode())
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["ok"] is False
+    assert "code 未回显" in body["error"]  # 缺 code 不编造 E 码（round-5 #1 回归钉）
+    assert "E1" not in body["error"] and "E2" not in body["error"] and "E3" not in body["error"]
+
+
+def test_platform_id_control_chars_422_both_entries(client):
+    """round-5 #2 回归钉：platform_id 含 CR/LF → 新端点 POST 与旧单行 PUT 两道 API 入口都 422
+    （与 system_key 同类用例「两道入口都钉」对称，防 validator 被删后注入面无声重开）。"""
+    r = client.post("/api/sync-endpoints", json={"platform_id": "bad\r\nid",
+                                                 "system_host": "127.0.0.1", "system_port": 8765})
+    assert r.status_code == 422
+    r2 = client.put("/api/sync-config", json={"system_host": "127.0.0.1", "system_port": 8765,
+                                              "platform_id": "bad\r\nid", "system_key": "k1"})
+    assert r2.status_code == 422
+
+
+def test_short_key_masked_fully(client, db_session):
+    """round-5 #6 回归钉：短于 8 位的存量 key 回显全遮蔽（不整 key 落屏幕）。"""
+    from app.models import SyncEndpoint as SE
+    db_session.add(SE(platform_id="pm-short", system_key="k1",
+                      system_host="127.0.0.1", system_port=8765, remark="", enabled=True))
+    db_session.commit()
+    rows = client.get("/api/sync-endpoints").json()
+    row = next(x for x in rows if x["platform_id"] == "pm-short")
+    assert row["key_tail"] == "…"  # 不含 "k1"
+    assert "k1" not in str(rows)
+
+
+def test_self_key_min_8_chars_422_both_entries(client):
+    """round-6 #1 回归钉：自填 key 至少 8 位——新建 POST 与更新 PUT 两道入口都 422。"""
+    r = client.post("/api/sync-endpoints", json={"platform_id": "pm-k8", "system_host": "127.0.0.1",
+                                                 "system_port": 8765, "system_key": "abc123"})
+    assert r.status_code == 422
+    eid = client.post("/api/sync-endpoints", json={"platform_id": "pm-k8b", "system_host": "127.0.0.1",
+                                                   "system_port": 8765}).json()["id"]
+    r2 = client.put(f"/api/sync-endpoints/{eid}", json={"system_host": "127.0.0.1", "system_port": 8765,
+                                                         "system_key": "abc123"})
+    assert r2.status_code == 422
+
+
+def test_migration_blocks_bad_host_too(client, db_session):
+    """round-6 #1 回归钉：迁移第三闸 system_host——带 URL 前缀的存量 host 挡在迁移口（两面 400，不入库）。"""
+    from app.models import SyncEndpoint as SE
+    db_session.add(SyncConfig(id=1, system_host="http://x", system_port=8765,
+                              platform_id="pm-badhost", system_key="legacy-k"))
+    db_session.commit()
+    r = client.get("/api/sync-endpoints")
+    assert r.status_code == 400
+    assert "迁移受阻" in r.json()["detail"]
+    r2 = client.post("/api/process-data/sync-send", json={})
+    assert r2.status_code == 400
+    assert "迁移受阻" in r2.json()["detail"]
+    assert db_session.query(SE).count() == 0
+
+
+def test_sync_send_all_disabled_says_disabled_not_never_built(client):
+    """round-6 #4 回归钉：全部端点停用 + 缺省发包 → 文案「全部对接实例已停用」，不误报「没建过标识」。"""
+    eid = client.post("/api/sync-endpoints", json={"platform_id": "pm-off3", "system_host": "127.0.0.1",
+                                                    "system_port": 8765}).json()["id"]
+    client.put(f"/api/sync-endpoints/{eid}", json={"system_host": "127.0.0.1", "system_port": 8765,
+                                                    "enabled": False})
+    r = client.post("/api/process-data/sync-send", json={})
+    assert r.status_code == 400
+    assert "全部对接实例已停用" in r.json()["detail"]
 
 
 def test_batch_id_microsecond_no_collision(client):
@@ -204,14 +277,31 @@ def test_system_key_rejects_control_chars_422(client):
 
 
 def test_migration_blocked_reason_surfaced(client, db_session):
-    """round-3 #5：旧单行 key 违规 → 迁移受阻且病根上浮（不报「没建过标识」误导排障）。"""
+    """round-3 #5 + round-4 #2：旧单行 key 违规 → 迁移受阻，病根在列表面与发包面双上浮；
+    坏 key 不入库（两件都验，不以「列表空」冒充合格）。"""
+    from app.models import SyncEndpoint as SE
     db_session.add(SyncConfig(id=1, system_host="127.0.0.1", system_port=8765,
                               platform_id="pm-badlegacy", system_key="bad\r\nkey"))
     db_session.commit()
     r = client.post("/api/process-data/sync-send", json={})
     assert r.status_code == 400
-    assert "迁移受阻" in r.json()["detail"]  # 病根可见
-    assert client.get("/api/sync-endpoints").json() == []  # 坏 key 不入库
+    assert "迁移受阻" in r.json()["detail"]  # 发包面病根可见
+    r2 = client.get("/api/sync-endpoints")
+    assert r2.status_code == 400  # 列表面同上浮（round-4 #2），不再静默回空表
+    assert "迁移受阻" in r2.json()["detail"]
+    assert db_session.query(SE).count() == 0  # 坏 key 不入库
+
+
+def test_migration_blocks_bad_platform_id_too(client, db_session):
+    """round-4 #1 回归钉：platform_id 兄弟字段同过值域闸——含 CR/LF 的存量 id 一样挡在迁移口。"""
+    from app.models import SyncEndpoint as SE
+    db_session.add(SyncConfig(id=1, system_host="127.0.0.1", system_port=8765,
+                              platform_id="bad\r\nid", system_key="k1"))
+    db_session.commit()
+    r = client.get("/api/sync-endpoints")
+    assert r.status_code == 400
+    assert "迁移受阻" in r.json()["detail"]
+    assert db_session.query(SE).count() == 0
 
 
 def test_header_contract_pinned(client, db_session):

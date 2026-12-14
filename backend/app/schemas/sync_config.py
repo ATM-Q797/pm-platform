@@ -49,6 +49,18 @@ def clean_system_key(v: str) -> str:
     return v
 
 
+def clean_platform_id(v: str) -> str:
+    """platform_id 值域尺（单一来源，与 clean_system_key 并列；round-4 #1）：
+    strip 后非空、禁空白/控制字符（含 CR/LF）与 URL 形（://）——platform_id 与 key
+    一同进 multipart 正文，CR/LF 破坏分片结构是同一类注入面，两把尺同紧。"""
+    v = (v or "").strip()
+    if not v:
+        raise ValueError("platform_id 不能为空")
+    if "://" in v or any(ch.isspace() for ch in v) or any(ord(ch) < 0x20 for ch in v):
+        raise ValueError("platform_id 不能含空白字符或 URL 分隔符")
+    return v
+
+
 class SyncConfigUpdate(BaseModel):
     """配置更新。system_key 留空 = 不修改（保留现值）。"""
     system_host: str = Field(max_length=255, min_length=1)
@@ -69,10 +81,7 @@ class SyncConfigUpdate(BaseModel):
     @field_validator("platform_id")
     @classmethod
     def _platform_id_nonblank(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("platform_id 不能为空")
-        return v
+        return clean_platform_id(v)  # 同一把尺（round-4 #1）：旧单行入口不再只拒空白整串
 
 
 class TestConnectionResult(BaseModel):

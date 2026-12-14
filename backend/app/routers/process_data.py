@@ -30,7 +30,7 @@ from app.database import get_db
 from app.models import Project, SyncEndpoint, TopicMaster, User
 from app.schemas.process_data import TopicMasterCreate, TopicMasterOut
 from app.schemas.sync_endpoint import SyncSendRequest, SyncSendResult
-from app.routers.sync_endpoints import _ensure_migrated
+from app.services.sync_endpoint_migration import ensure_migrated
 
 router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"])
 
@@ -200,7 +200,7 @@ def sync_send(
     选定实例发包（用户口径②）：endpoint_id 缺省取首个启用端点（单实例免选）。
     dry_run=True 只组包回显清单（不发）——发前预检用。
     """
-    migrate_err = _ensure_migrated(db)  # 旧单行配置直连发包也先迁移（round-1 #3）
+    migrate_err = ensure_migrated(db)  # 旧单行配置直连发包也先迁移（round-1 #3）
     if payload.endpoint_id is not None:
         row = db.get(SyncEndpoint, payload.endpoint_id)
         if row is None:
@@ -208,7 +208,10 @@ def sync_send(
     else:
         row = db.scalar(select(SyncEndpoint).where(SyncEndpoint.enabled.is_(True)).order_by(SyncEndpoint.id))
         if row is None:
-            detail = "无可用对接实例——先到「对接配置」建标识（选定实例发包）"
+            # 有端点但全停用 ≠ 没建过标识——文案分开报（round-6 #4）
+            any_endpoint = db.scalar(select(SyncEndpoint.id).limit(1))
+            detail = ("全部对接实例已停用——到「对接配置」启用其一" if any_endpoint is not None
+                      else "无可用对接实例——先到「对接配置」建标识（选定实例发包）")
             if migrate_err:
                 detail = migrate_err  # 病根上浮（round-3 #2）：迁移受阻 ≠ 没建过标识
             raise HTTPException(status_code=400, detail=detail)
@@ -263,5 +266,5 @@ def sync_send(
     # （mvp/run.py「if _r.get("accepted") is not True:」），缺 accepted 的回执也按失败呈（round-2 #2）
     if receipt.get("accepted") is not True:
         return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
-                              error="收包端拒收（%s）：%s" % (receipt.get("code") or "E2003", receipt.get("reason") or "契约闸未过"))
+                              error="收包端拒收（%s）：%s" % (receipt.get("code") or "code 未回显", receipt.get("reason") or "契约闸未过"))
     return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt)

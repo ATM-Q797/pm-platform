@@ -3,8 +3,8 @@
 场景：后续开放其他管理员接入各自邮箱数据 = N 组独立「平台↔本机」1:1 连接（协议零改动，
 各组独立握手）。每行 = 一个对接实例：自定义标识 platform_id + 平台生成密钥 + 本机地址。
 key 存库明文（出示方必须可读才能在握手/发包时出示——与 LLM 平台验证方哈希存储的本质差异，
-用户 2026-12-14 批准口径①）；回显一律脱敏（只回尾 4 位），明文仅生成/轮换时返回一次。
-迁移：旧单行 sync_config 首次访问时迁入本表首行（见 routers/sync_endpoints._ensure_migrated）。
+用户 2026-12-14 批准口径①）；回显脱敏：≥8 位只回尾 4 位，短 key 只回「…」，明文仅生成/轮换时返回一次。
+迁移：旧单行 sync_config 首次访问时迁入本表首行（见 services/sync_endpoint_migration.ensure_migrated）。
 """
 from __future__ import annotations
 
