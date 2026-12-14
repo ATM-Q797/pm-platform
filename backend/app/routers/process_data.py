@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import date
+import json
+import secrets
+from datetime import date, datetime
 from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from sqlalchemy import select
@@ -24,8 +27,10 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import require_role
 from app.database import get_db
-from app.models import Project, TopicMaster, User
+from app.models import Project, SyncEndpoint, TopicMaster, User
 from app.schemas.process_data import TopicMasterCreate, TopicMasterOut
+from app.schemas.sync_endpoint import SyncSendRequest, SyncSendResult
+from app.routers.sync_endpoints import _ensure_migrated
 
 router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"])
 
@@ -33,6 +38,7 @@ router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"]
 HEAD_PROJECTS = ["project_no", "category", "name", "owner", "market",
                  "plan_start", "plan_end", "platform_status", "stage_no"]
 HEAD_TOPICS = ["topic_code", "显示名", "判据描述", "主题词", "排除词", "发件人", "是否启用"]
+HEAD_DECISIONS = ["message_id", "item_type", "target", "decision", "decided_at", "decided_by", "备注"]
 
 
 def _csv_response(buf: io.StringIO, file_stem: str, download_name: str) -> Response:
@@ -56,19 +62,12 @@ def _csv_response(buf: io.StringIO, file_stem: str, download_name: str) -> Respo
     )
 
 
-@router.get("/export/projects")
-def export_projects_csv(
-    db: Session = Depends(get_db),
-    user: User = Depends(require_role("admin")),
-):
-    """项目清单.csv（9 列）：项目行 stage_no 置空、阶段行 stage_no=phase_type（P1 批口径②既定）。
-
-    全量含专项（is_special 不过滤——P1 批口径③）。阶段行 name 填阶段名、owner 填负责人串
-    （契约未禁非空；包间差异对比把阶段名/负责人变化算变更，语义正确）。
-    """
+def _projects_csv_text(db: Session):
+    """项目清单.csv 文本 + 数据行数（不含表头）。项目行 stage_no 置空、阶段行 stage_no=phase_type。"""
     buf = io.StringIO()
     w = csv.writer(buf)  # RFC 4180：QUOTE_MINIMAL 自动处理逗号/引号/换行
     w.writerow(HEAD_PROJECTS)
+    n = 0
     projects = list(db.scalars(select(Project).order_by(Project.id)))
     for p in projects:
         # 项目行：主数据 8 列 + stage_no 空
@@ -78,6 +77,7 @@ def export_projects_csv(
             p.plan_end.isoformat() if p.plan_end else "",
             p.status or "", "",
         ])
+        n += 1
         # 阶段行：stage_no = phase_type（P1 批口径②）；name=阶段名、owner=负责人串
         for ph in sorted(p.phases, key=lambda x: x.sequence):
             w.writerow([
@@ -88,15 +88,12 @@ def export_projects_csv(
                 ph.plan_end.isoformat() if ph.plan_end else "",
                 "", ph.phase_type or "",
             ])
-    return _csv_response(buf, "projects", "项目清单")
+            n += 1
+    return buf.getvalue(), n
 
 
-@router.get("/export/topics")
-def export_topics_csv(
-    db: Session = Depends(get_db),
-    user: User = Depends(require_role("admin")),
-):
-    """专题清单.csv（7 列）：topic_master 全行；多值字段「｜」分隔（本机 anchor_pool 拆分契约）。"""
+def _topics_csv_text(db: Session):
+    """专题清单.csv 文本 + 数据行数（不含表头）。多值「｜」分隔（本机拆分契约）。"""
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(HEAD_TOPICS)
@@ -107,7 +104,45 @@ def export_topics_csv(
             t.keywords or "", t.exclude_words or "", t.senders or "",
             "是" if t.enabled else "否",
         ])
-    return _csv_response(buf, "topics", "专题清单")
+    return buf.getvalue(), len(rows)
+
+
+def _build_multipart(fields, files):
+    """手工 multipart：文件名 UTF-8 原样进 Content-Disposition——收端 `_parse_multipart` 按裸 UTF-8
+    解 filename，不走 httpx files=（非 ASCII 文件名的头部编码不受控会错位）。"""
+    boundary = "----pmSync" + secrets.token_hex(8)
+    out = b""
+    for name, val in fields.items():
+        out += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, name, val)).encode("utf-8")
+    for name, (fn, data) in files.items():
+        out += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: text/csv\r\n\r\n" % (boundary, name, fn)).encode("utf-8")
+        out += data + b"\r\n"
+    out += ("--%s--\r\n" % boundary).encode("utf-8")
+    return out, boundary
+
+
+@router.get("/export/projects")
+def export_projects_csv(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """项目清单.csv（9 列）：项目行 stage_no 置空、阶段行 stage_no=phase_type（P1 批口径②既定）。
+
+    全量含专项（is_special 不过滤——P1 批口径③）。阶段行 name 填阶段名、owner 填负责人串
+    （契约未禁非空；包间差异对比把阶段名/负责人变化算变更，语义正确）。
+    """
+    text, _ = _projects_csv_text(db)
+    return _csv_response(io.StringIO(text), "projects", "项目清单")
+
+
+@router.get("/export/topics")
+def export_topics_csv(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """专题清单.csv（7 列）：topic_master 全行；多值字段「｜」分隔（本机 anchor_pool 拆分契约）。"""
+    text, _ = _topics_csv_text(db)
+    return _csv_response(io.StringIO(text), "topics", "专题清单")
 
 
 @router.get("/topics/master", response_model=list[TopicMasterOut])
@@ -152,3 +187,81 @@ def create_topic_master(
         raise HTTPException(status_code=409, detail=f"专题码重复：{code}（一个码一个语义，请换码或编辑既有专题）") from exc
     db.refresh(row)
     return row
+
+
+@router.post("/sync-send", response_model=SyncSendResult)
+def sync_send(
+    payload: SyncSendRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """数据同步发包（P4-pre）：组 5 文件包 → multipart 发本机 /api/platform/sync → 一段回执。
+
+    选定实例发包（用户口径②）：endpoint_id 缺省取首个启用端点（单实例免选）。
+    dry_run=True 只组包回显清单（不发）——发前预检用。
+    """
+    migrate_err = _ensure_migrated(db)  # 旧单行配置直连发包也先迁移（round-1 #3）
+    if payload.endpoint_id is not None:
+        row = db.get(SyncEndpoint, payload.endpoint_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"指定端点不存在：{payload.endpoint_id}")
+    else:
+        row = db.scalar(select(SyncEndpoint).where(SyncEndpoint.enabled.is_(True)).order_by(SyncEndpoint.id))
+        if row is None:
+            detail = "无可用对接实例——先到「对接配置」建标识（选定实例发包）"
+            if migrate_err:
+                detail = migrate_err  # 病根上浮（round-3 #2）：迁移受阻 ≠ 没建过标识
+            raise HTTPException(status_code=400, detail=detail)
+    if not row.enabled:
+        raise HTTPException(status_code=400, detail=f"端点已停用：{row.platform_id}")
+    proj_text, n_proj = _projects_csv_text(db)
+    top_text, n_top = _topics_csv_text(db)
+    batch_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # 微秒段（round-1 #2）：同秒两发不撞收端幂等回放
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    params = json.dumps({"mail_window": {"mode": "increment"}, "request_ts": now_iso}, ensure_ascii=False)
+    meta = json.dumps({"batch_id": batch_id,
+                       "row_counts": {"project": n_proj, "topic": n_top, "decision": 0},
+                       "generated_at": now_iso}, ensure_ascii=False)
+    dec_text = ",".join(HEAD_DECISIONS) + "\r\n"
+    files = {
+        "项目清单.csv": ("项目清单.csv", ("\ufeff" + proj_text).encode("utf-8")),
+        "专题清单.csv": ("专题清单.csv", ("\ufeff" + top_text).encode("utf-8")),
+        "决策回推.csv": ("决策回推.csv", ("\ufeff" + dec_text).encode("utf-8")),
+        "请求参数.json": ("请求参数.json", params.encode("utf-8")),
+        "元数据.json": ("元数据.json", meta.encode("utf-8")),
+    }
+    if payload.dry_run:
+        return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, dry_run=True,
+                              receipt={"row_counts": {"project": n_proj, "topic": n_top, "decision": 0},
+                                       "bytes": sum(len(d) for _, (_, d) in files.items())})
+    fields = {"platform_id": row.platform_id, "system_key": row.system_key}
+    body, boundary = _build_multipart(fields, files)
+    url = "http://%s:%d/api/platform/sync" % (row.system_host, row.system_port)
+    try:
+        resp = httpx.post(url, content=body,
+                          headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary},
+                          timeout=30.0)
+    except httpx.TimeoutException:
+        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
+                              error="发包超时（%s，30s 无响应）" % url)
+    except httpx.HTTPError as exc:
+        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
+                              error="无法连接 %s：%s" % (url, exc.__class__.__name__))
+    except Exception as exc:  # noqa: BLE001 —— 契约闭合：任何异常回可读原因
+        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
+                              error="发包异常：%s: %s" % (exc.__class__.__name__, exc))
+    try:
+        receipt = resp.json()
+    except ValueError:
+        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
+                              error="收包端返回非 JSON（HTTP %d）" % resp.status_code)
+    if resp.status_code != 200 or not isinstance(receipt, dict):
+        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
+                              error="收包端 HTTP %d：%s" % (resp.status_code, str(receipt)[:200]))
+    # 业务拒收必须对外呈失败（round-1 #1，业务门 R8）：收端拒包回执是 200+accepted=False 形
+    # （E1004 版本倒退 / E2001 表头漂移 / E2003 缺件…）——严格形「is not True」与收端惯例同尺
+    # （mvp/run.py「if _r.get("accepted") is not True:」），缺 accepted 的回执也按失败呈（round-2 #2）
+    if receipt.get("accepted") is not True:
+        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
+                              error="收包端拒收（%s）：%s" % (receipt.get("code") or "E2003", receipt.get("reason") or "契约闸未过"))
+    return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt)

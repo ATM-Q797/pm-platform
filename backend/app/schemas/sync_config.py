@@ -40,12 +40,26 @@ def validate_system_host(v: str) -> str:
     return v
 
 
+def clean_system_key(v: str) -> str:
+    """system_key 值域尺（单一来源，round-3 #3）：strip 后拒空白/控制字符、放行空串（留空=不改语义）。
+    含 CR/LF 的 key 进 multipart 正文会破坏分片结构——新端点入口、旧单行入口、迁移拷贝共用此尺。"""
+    v = (v or "").strip()
+    if v and (any(ch.isspace() for ch in v) or any(ord(ch) < 0x20 for ch in v)):
+        raise ValueError("system_key 不能含空白或控制字符")
+    return v
+
+
 class SyncConfigUpdate(BaseModel):
     """配置更新。system_key 留空 = 不修改（保留现值）。"""
     system_host: str = Field(max_length=255, min_length=1)
     system_port: int = Field(ge=1, le=65535)
     platform_id: str = Field(max_length=64, min_length=1)
     system_key: str = Field(default="", max_length=255)
+
+    @field_validator("system_key")
+    @classmethod
+    def _key_no_cr(cls, v: str) -> str:
+        return clean_system_key(v)  # 同一把尺（round-3 #3 单一来源）；round-2 #1 的旧单行入口闸
 
     @field_validator("system_host")
     @classmethod
