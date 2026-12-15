@@ -7,7 +7,7 @@
 
 权限：全部 admin（用户 2026-12-11「相关功能权限仅admin」裁定）。
 编码：全部 CSV = UTF-8 with BOM（协议 §三「Excel 直开」）；转义交 csv 模块（RFC 4180，
-协议 §三 转义条款草案的平台侧兑现）。导出范围 = 全量含专项（is_special 不过滤——P1 批口径③）。
+协议 §三 转义条款的平台侧兑现）。导出范围 = 全量含专项（is_special 不过滤——P1 批口径③）。
 """
 from __future__ import annotations
 
