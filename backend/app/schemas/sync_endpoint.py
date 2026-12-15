@@ -97,3 +97,5 @@ class SyncSendResult(BaseModel):
     dry_run: bool = False
     receipt: dict = {}
     error: str | None = None
+    delivery: dict | None = None        # P4 接入：S4 交付数据落表摘要
+    delivery_error: str | None = None   # P4 接入：交付拉取/落表失败的可读原因

@@ -132,13 +132,21 @@ def test_sync_send_real_receipt_passthrough(client, monkeypatch):
         captured["body"] = content
         return _Resp()
 
+    class _DelivResp:
+        status_code = 200
+        def json(self):
+            return {"ok": True, "batch_id": "20261214-220000", "delivered_at": "",
+                    "projects": [], "topics": [], "reference": []}
+
     monkeypatch.setattr(pd.httpx, "post", _fake_post)
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _DelivResp())
     r = client.post("/api/process-data/sync-send", json={})
     body = r.json()
     assert body["ok"] is True
     assert body["receipt"]["added"] == 3  # 一段回执原样透传
     assert captured["url"].endswith("/api/platform/sync")
     assert "项目清单.csv".encode("utf-8") in captured["body"]  # 中文文件名原样进 multipart
+    assert body["delivery"] == {"projects": 0, "project_timelines": 0, "topics": 0, "topic_timelines": 0}
 
 
 def test_sync_send_rejected_pack_shows_failure(client, monkeypatch):

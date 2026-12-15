@@ -124,3 +124,92 @@ def test_process_data_admin_only(client, db_session):
     assert client.get("/api/process-data/topics/master").status_code == 403
     assert client.post("/api/process-data/topics/master", json={
         "topic_code": "x", "display_name": "x", "criteria_desc": "y"}).status_code == 403
+    assert client.get("/api/process-data/projects").status_code == 403
+    assert client.get("/api/process-data/topics").status_code == 403
+
+
+# ── P4 接入：S4 交付拉取落表 + 待审卡片接口 ──
+
+def _delivery_payload():
+    return {
+        "ok": True, "batch_id": "x", "delivered_at": "2026-12-15 12:00:00",
+        "projects": [{
+            "project_no": "P-D1", "project_name": "交付项目一", "platform_status": "进行中",
+            "current_stage": "样机打样", "latest_dynamic": "最新动态一句", "email_count": 2,
+            "timelines": [{"timeline_day": "2026-12-14", "timeline_summary": "日摘要",
+                           "key_owner": "张三", "mail_subject": "主题",
+                           "message_ids": ["m1", "m2"]}],
+        }],
+        "topics": [{
+            "topic_code": "cert", "topic_name": "认证与合规", "latest_dynamic": "专题动态",
+            "email_count": 1, "confirm_status": "auto",
+            "timelines": [{"timeline_day": "2026-12-14", "timeline_summary": "t",
+                           "mail_subject": "s", "key_owner": "李四", "message_ids": ["m1"]}],
+        }],
+        "reference": [],
+    }
+
+
+def test_delivery_cards_empty_without_batch(client):
+    body = client.get("/api/process-data/projects").json()
+    assert body == {"batch_id": "", "delivered_at": "", "projects": []}
+    body = client.get("/api/process-data/topics").json()
+    assert body == {"batch_id": "", "delivered_at": "", "topics": []}
+
+
+def test_sync_send_stores_delivery_and_lights_cards(client, monkeypatch):
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-del1", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0}
+
+    class _Get:
+        status_code = 200
+        def json(self):
+            return _delivery_payload()
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Post())
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _Get())
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["ok"] is True
+    assert body["delivery"] == {"projects": 1, "project_timelines": 1, "topics": 1, "topic_timelines": 1}
+    assert body["delivery_error"] is None
+
+    pj = client.get("/api/process-data/projects").json()
+    assert pj["batch_id"] == body["batch_id"]
+    assert len(pj["projects"]) == 1
+    p = pj["projects"][0]
+    assert p["project_no"] == "P-D1" and p["current_stage"] == "样机打样"
+    assert p["timelines"][0]["message_ids"] == ["m1", "m2"]
+
+    tp = client.get("/api/process-data/topics").json()
+    assert len(tp["topics"]) == 1
+    assert tp["topics"][0]["topic_code"] == "cert"
+    assert tp["topics"][0]["timelines"][0]["message_ids"] == ["m1"]
+
+
+def test_delivery_fetch_failure_keeps_ok_with_delivery_error(client, monkeypatch):
+    import httpx
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-del2", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0}
+
+    def _boom(url, params=None, timeout=None):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Post())
+    monkeypatch.setattr(pd.httpx, "get", _boom)
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["ok"] is True          # 一段回执已 accepted，不因交付拉取失败翻车
+    assert body["delivery"] is None
+    assert "无法连接" in body["delivery_error"]
+    assert client.get("/api/process-data/projects").json()["projects"] == []

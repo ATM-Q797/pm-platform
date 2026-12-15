@@ -13,6 +13,7 @@ import time
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_role
@@ -37,18 +38,35 @@ def _get_row(db: Session) -> SyncConfig | None:
     return db.get(SyncConfig, 1)
 
 
+def _display_host(raw: str) -> str:
+    """回显用主机名（#44）：与 test_connection 同一把尺（validate_system_host 规范化）；
+    存量坏值不让 GET 掀翻，退化为 strip 原样。"""
+    try:
+        return validate_system_host(raw or "")
+    except ValueError:
+        return (raw or "").strip()
+
+
 def _to_out(row: SyncConfig | None) -> SyncConfigOut:
     if row is None:
         return SyncConfigOut(protocol_version=PROTOCOL_VERSION)
     return SyncConfigOut(
         configured=bool(row.system_host and row.platform_id and row.system_key),
-        system_host=row.system_host,
+        system_host=_display_host(row.system_host),
         system_port=row.system_port,
         platform_id=row.platform_id,
         has_system_key=bool(row.system_key),
         protocol_version=PROTOCOL_VERSION,
         updated_at=row.updated_at,
     )
+
+
+def _apply_update(row: SyncConfig, payload: SyncConfigUpdate) -> None:
+    row.system_host = payload.system_host.strip()
+    row.system_port = payload.system_port
+    row.platform_id = payload.platform_id.strip()
+    if payload.system_key.strip():  # 留空 = 不改（明确契约，不静默清空凭据）
+        row.system_key = payload.system_key.strip()
 
 
 @router.get("", response_model=SyncConfigOut)
@@ -71,12 +89,18 @@ def update_sync_config(
     if row is None:
         row = SyncConfig(id=1)
         db.add(row)
-    row.system_host = payload.system_host.strip()
-    row.system_port = payload.system_port
-    row.platform_id = payload.platform_id.strip()
-    if payload.system_key.strip():  # 留空 = 不改（明确契约，不静默清空凭据）
-        row.system_key = payload.system_key.strip()
-    db.commit()
+    _apply_update(row, payload)
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发首存竞态（#43）：两请求同时见 row=None 各自 add(id=1) → 后到者撞主键。
+        # 回滚后重读走更新路径（另一请求已建行）——同款 200，不裸 500。
+        db.rollback()
+        row = _get_row(db)
+        if row is None:
+            raise
+        _apply_update(row, payload)
+        db.commit()
     db.refresh(row)
     return _to_out(row)
 

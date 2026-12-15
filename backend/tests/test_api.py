@@ -300,6 +300,46 @@ def test_resource_crud(client):
     assert client.delete(f"/api/resources/{rid}").status_code == 204
 
 
+def test_resource_write_requires_role(client, db_session):
+    """#37 回归钉：POST/PUT/DELETE /api/resources 加角色门（viewer 403，不再是登录即可写）。"""
+    from app.core.security import hash_password
+    from app.models import Resource, User
+    db_session.add(Resource(name="被保护员工", role="测试"))
+    db_session.add(User(username="rviewer", name="观察者资源", role="viewer",
+                        password_hash=hash_password("testpass"), must_change_password=False))
+    db_session.commit()
+    rid = db_session.query(Resource).filter(Resource.name == "被保护员工").one().id
+    client.post("/api/auth/logout")
+    client.post("/api/auth/login", json={"username": "rviewer", "password": "testpass"})
+    assert client.post("/api/resources", json={"name": "越权员工", "role": "测试"}).status_code == 403
+    assert client.put(f"/api/resources/{rid}", json={"role": "工业设计"}).status_code == 403
+    assert client.delete(f"/api/resources/{rid}").status_code == 403
+    assert client.get("/api/resources").status_code == 200  # 读面不受影响
+
+
+def test_create_resource_race_maps_to_400(client, db_session, monkeypatch):
+    """#38 回归钉：先查后插竞态撞唯一约束 → 400「已存在」，不裸 500。"""
+    from app.models import Resource
+    db_session.add(Resource(name="竞态员工", role="测试"))
+    db_session.commit()
+
+    orig_scalars = db_session.scalars
+
+    def _blind_scalars(*args, **kwargs):
+        # 只让「查重」这一步看不到已有行（模拟另一请求抢先插入的窗口）；
+        # 其它查询照常（也兜底：本请求路径上查重是唯一一次 scalars 调用）
+        class _Empty:
+            def first(self):
+                return None
+        return _Empty()
+
+    monkeypatch.setattr(db_session, "scalars", _blind_scalars)
+    resp = client.post("/api/resources", json={"name": "竞态员工", "role": "测试"})
+    monkeypatch.setattr(db_session, "scalars", orig_scalars)
+    assert resp.status_code == 400
+    assert "已存在" in resp.json()["detail"]
+
+
 # ---------- 模板 CRUD ----------
 
 def test_template_crud(client):

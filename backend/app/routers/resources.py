@@ -8,9 +8,10 @@ from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, require_role
 from app.database import get_db
 from app.models import ConflictOverride, Phase, Project, Resource, User
 from app.schemas import (
@@ -246,13 +247,18 @@ def get_heatmap(weeks: int = 12, granularity: str = "week", db: Session = Depend
 def create_resource(
     payload: ResourceCreate,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role("admin", "manager")),
 ):
     if db.scalars(select(Resource).where(Resource.name == payload.name)).first():
         raise HTTPException(400, f"人员 {payload.name} 已存在")
     resource = Resource(**payload.model_dump())
     db.add(resource)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发重名竞态（#38）：先查后插非原子，唯一约束冲突折成同款 400 而非裸 500
+        db.rollback()
+        raise HTTPException(400, f"人员 {payload.name} 已存在")
     db.refresh(resource)
     return resource
 
@@ -262,7 +268,7 @@ def update_resource(
     resource_id: int,
     payload: ResourceUpdate,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role("admin", "manager")),
 ):
     resource = db.get(Resource, resource_id)
     if resource is None:
@@ -274,7 +280,11 @@ def update_resource(
             raise HTTPException(400, f"人员 {data['name']} 已存在")
     for k, v in data.items():
         setattr(resource, k, v)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(400, f"人员 {data.get('name', resource.name)} 已存在")
     db.refresh(resource)
     return resource
 
@@ -283,7 +293,7 @@ def update_resource(
 def delete_resource(
     resource_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role("admin", "manager")),
 ):
     resource = db.get(Resource, resource_id)
     if resource is None:

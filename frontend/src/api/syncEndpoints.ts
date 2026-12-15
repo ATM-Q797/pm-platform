@@ -42,6 +42,14 @@ export interface SyncSendResult {
     [k: string]: unknown
   }
   error?: string | null
+  /** P4 接入：S4 交付数据落表摘要（sync_send 拉取 delivery 端点后） */
+  delivery?: {
+    projects: number
+    project_timelines: number
+    topics: number
+    topic_timelines: number
+  } | null
+  delivery_error?: string | null
 }
 
 export async function listEndpoints(): Promise<SyncEndpoint[]> {
@@ -93,8 +101,9 @@ export async function testHandshake(id: number): Promise<HandshakeResult> {
   return data
 }
 
-/** 数据同步发包（P4-pre）：组 5 文件包 → 发本机 /api/platform/sync → 一段回执 */
+/** 数据同步发包（P4-pre）：组 5 文件包 → 发本机 /api/platform/sync → 一段回执。
+ *  后端在同一请求里串行做「发包 30s + 交付拉取 30s」两次下游调用，本请求超时放宽到 90s。 */
 export async function syncSend(payload: { endpoint_id?: number; dry_run?: boolean } = {}): Promise<SyncSendResult> {
-  const { data } = await client.post<SyncSendResult>('/process-data/sync-send', payload)
+  const { data } = await client.post<SyncSendResult>('/process-data/sync-send', payload, { timeout: 90000 })
   return data
 }

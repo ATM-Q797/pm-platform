@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Alert, Button, Empty, Select, Space, Tag, Typography } from 'antd'
+import { Alert, Button, Collapse, Empty, Select, Space, Tag, Typography } from 'antd'
 import { CloudUploadOutlined, LinkOutlined, SyncOutlined } from '@ant-design/icons'
 import { listEndpoints, syncSend, type SyncEndpoint, type SyncSendResult } from '../../api/syncEndpoints'
+import { listProjectCards, type DeliveryProjectCard } from '../../api/processData'
 
 /**
- * 项目汇聚与审核（设计 §二）——P4-pre 数据同步按钮 + 状态条 + 空态。
- * 数据同步 = 组 5 文件包（项目清单/专题清单/决策回推/请求参数/元数据）发本机，
- * 一段回执展示在状态条（批次/新增/变更/删除/警告）。选定实例发包（用户口径②）。
- * 项目卡数据面待 S4 交付端点点亮（设计 §八）；日级决策交互 = P5。
+ * 项目汇聚与审核（设计 §二 · P4 数据面）：
+ * 数据同步 = 组 5 文件包发本机 → 一段回执 → 拉 S4 交付端点（delivery_* 落表）→ 待审项目卡点亮。
+ * 选定实例发包（用户口径②）；日级决策交互归 P5。
  */
 export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSyncConfig: () => void }) {
   const [endpoints, setEndpoints] = useState<SyncEndpoint[]>([])
   const [endpointId, setEndpointId] = useState<number | undefined>(undefined)
   const [sending, setSending] = useState(false)
   const [result, setResult] = useState<SyncSendResult | null>(null)
+  const [cards, setCards] = useState<DeliveryProjectCard[]>([])
 
   const loadEndpoints = useCallback(async () => {
     try {
@@ -25,15 +26,27 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
     }
   }, [])
 
+  const loadCards = useCallback(async () => {
+    try {
+      const resp = await listProjectCards()
+      setCards(resp.projects)
+    } catch {
+      // 卡片读不到不阻塞页面——空态仍可见，同步按钮仍可用
+    }
+  }, [])
+
   useEffect(() => {
     loadEndpoints()
-  }, [loadEndpoints])
+    loadCards()
+  }, [loadEndpoints, loadCards])
 
   const handleSync = async () => {
     setSending(true)
     setResult(null)
     try {
-      setResult(await syncSend(endpointId ? { endpoint_id: endpointId } : {}))
+      const r = await syncSend(endpointId ? { endpoint_id: endpointId } : {})
+      setResult(r)
+      if (r.ok) loadCards()
     } catch (e) {
       setResult({ ok: false, batch_id: '', endpoint: '', dry_run: false, receipt: {}, error: (e as Error).message })
     } finally {
@@ -76,6 +89,7 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
           message={
             `同步完成 · 批次 ${result.batch_id} · 目标 ${result.endpoint} · ` +
             `新增 ${Number(result.receipt.added ?? 0)} · 变更 ${Number(result.receipt.updated ?? 0)} · 删除 ${Number(result.receipt.deleted ?? 0)}` +
+            (result.delivery ? ` · 交付入库 项目 ${result.delivery.projects} / 专题 ${result.delivery.topics}` : '') +
             (result.receipt.warning ? ` · ⚠ ${result.receipt.warning}` : '')
           }
           description={result.receipt.reason ? String(result.receipt.reason) : undefined}
@@ -92,13 +106,68 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
         />
       ))}
 
-      {/* 待审项目卡数据面：S4 交付端点点亮（设计 §八）——本期维持空态 */}
-      <Empty
-        description="暂无待审数据——点击「数据同步」从邮件提取系统拉取"
-        style={{ padding: '40px 0' }}
-      >
-        <Button type="link" icon={<LinkOutlined />} onClick={onOpenSyncConfig}>未配置对接？前往「对接配置」</Button>
-      </Empty>
+      {result && result.ok && result.delivery_error && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="交付数据拉取失败（卡片未刷新）"
+          description={result.delivery_error}
+          closable
+        />
+      )}
+
+      {/* 待审项目卡数据面（P4 点亮） */}
+      {cards.length === 0 ? (
+        <Empty
+          description="暂无待审数据——点击「数据同步」从邮件提取系统拉取"
+          style={{ padding: '40px 0' }}
+        >
+          <Button type="link" icon={<LinkOutlined />} onClick={onOpenSyncConfig}>未配置对接？前往「对接配置」</Button>
+        </Empty>
+      ) : (
+        <Collapse
+          items={cards.map((p) => ({
+            key: p.project_no,
+            label: (
+              <Space wrap>
+                <strong>{p.project_no}</strong>
+                <span>{p.project_name}</span>
+                {p.platform_status && <Tag color="blue">{p.platform_status}</Tag>}
+                <span>当前阶段：{p.current_stage || '—'}</span>
+                <span>{p.email_count} 封</span>
+                {(p.plan_start || p.plan_end) && (
+                  <span>计划 {p.plan_start ?? '—'} ~ {p.plan_end ?? '—'}</span>
+                )}
+              </Space>
+            ),
+            children: (
+              <div>
+                <div style={{ marginBottom: 8 }}>最新动态：{p.latest_dynamic || '—'}</div>
+                {p.timelines.length === 0 ? (
+                  <Typography.Text type="secondary">暂无时间线</Typography.Text>
+                ) : (
+                  p.timelines.map((t) => (
+                    <div
+                      key={t.timeline_day}
+                      style={{ borderTop: '1px solid var(--glass-border, #eee)', padding: '6px 0' }}
+                    >
+                      <Space wrap>
+                        <Tag>{t.timeline_day}</Tag>
+                        <span>{t.timeline_summary || '—'}</span>
+                      </Space>
+                      <div style={{ color: 'var(--text-secondary, #888)' }}>
+                        {t.key_owner ? `关键人：${t.key_owner}` : ''}
+                        {t.mail_subject ? ` ｜ 主题：${t.mail_subject}` : ''}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            ),
+          }))}
+        />
+      )}
 
       {enabledEndpoints.length === 0 && (
         <Alert

@@ -320,3 +320,45 @@ def test_handshake_sends_ts_for_clock_tolerance(client, monkeypatch):
     assert seen_payload.get("platform_id") == "pm-01"
     assert seen_payload.get("system_key") == "sk"
     assert abs(seen_payload.get("ts", 0) - _time.time()) < 60
+
+
+# ---------- #44 回显规范化 / #43 upsert 并发 ----------
+
+def test_get_config_normalizes_padded_host(client, db_session):
+    """#44：存量行包边空白 host 回显走 test 同一把尺（validate_system_host 规范化）。"""
+    from app.models import SyncConfig as SyncConfigRow
+    db_session.add(SyncConfigRow(
+        id=1, system_host=" 127.0.0.1 ", system_port=8080,
+        platform_id="p", system_key="k",
+    ))
+    db_session.commit()
+    body = client.get("/api/sync-config").json()
+    assert body["system_host"] == "127.0.0.1"
+
+
+def test_put_upsert_race_retries_as_update(client, db_session, monkeypatch):
+    """#43：并发首存撞主键（IntegrityError）→ 回滚重读走更新路径，200 不裸 500。"""
+    from app.models import SyncConfig as SyncConfigRow
+    db_session.add(SyncConfigRow(
+        id=1, system_host="h-old", system_port=8765,
+        platform_id="pm-old", system_key="k-old",
+    ))
+    db_session.commit()
+
+    real_get = sync_config_router._get_row
+    calls = {"n": 0}
+
+    def _race_get(db):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # 首次读：另一请求尚未提交（竞态窗口）
+        return real_get(db)
+
+    monkeypatch.setattr(sync_config_router, "_get_row", _race_get)
+    resp = _put_config(client, system_host="h-new", platform_id="pm-new", system_key="")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["system_host"] == "h-new"
+    assert body["platform_id"] == "pm-new"
+    assert body["has_system_key"] is True  # 留空 = 不改
+    assert calls["n"] >= 2

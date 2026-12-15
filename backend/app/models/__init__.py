@@ -18,6 +18,13 @@ from app.models.sync_config import SyncConfig
 from app.models.sync_endpoint import SyncEndpoint
 from app.models.topic_master import TopicMaster
 from app.models.user_favorite import UserFavorite
+from app.models.delivery import (
+    DeliveryBatch,
+    DeliveryProject,
+    DeliveryProjectTimeline,
+    DeliveryTopic,
+    DeliveryTopicTimeline,
+)
 
 __all__ = [
     "Resource",
@@ -42,4 +49,9 @@ __all__ = [
     "SyncConfig",
     "SyncEndpoint",
     "TopicMaster",
+    "DeliveryBatch",
+    "DeliveryProject",
+    "DeliveryProjectTimeline",
+    "DeliveryTopic",
+    "DeliveryTopicTimeline",
 ]

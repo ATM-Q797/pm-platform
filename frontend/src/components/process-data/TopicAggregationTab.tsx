@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Button, Collapse, Empty, Form, Input, Modal, Space, Switch, Tag, message } from 'antd'
+import { Button, Collapse, Empty, Form, Input, Modal, Space, Switch, Tag, Typography, message } from 'antd'
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons'
-import { createTopicMaster, listTopicMaster, type TopicMaster } from '../../api/processData'
+import {
+  createTopicMaster,
+  listTopicCards,
+  listTopicMaster,
+  type DeliveryTopicCard,
+  type TopicMaster,
+} from '../../api/processData'
 
 /**
  * 专题汇聚与审核（设计 §三）——P3 数据面：专题录入弹窗 + 主数据折叠区。
- * 待审专题卡数据面归 P4（delivery 入库后点亮）；日级决策交互归 P5。
+ * 待审专题卡 = P4 数据面（delivery 入库后点亮）；日级决策交互归 P5。
  * 录入落 topic_master 平台主数据（权威源），随下次同步包「专题清单.csv」下发本机。
  */
 export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncConfig: () => void }) {
@@ -14,6 +20,7 @@ export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncCo
   const [listLoading, setListLoading] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [cards, setCards] = useState<DeliveryTopicCard[]>([])
 
   const load = useCallback(async () => {
     setListLoading(true)
@@ -26,9 +33,19 @@ export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncCo
     }
   }, [])
 
+  const loadCards = useCallback(async () => {
+    try {
+      const resp = await listTopicCards()
+      setCards(resp.topics)
+    } catch {
+      // 卡片读不到不阻塞页面——空态仍可见
+    }
+  }, [])
+
   useEffect(() => {
     load()
-  }, [load])
+    loadCards()
+  }, [load, loadCards])
 
   const openModal = () => {
     form.resetFields()
@@ -75,13 +92,53 @@ export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncCo
         </Button>
       </Space>
 
-      {/* 待审专题卡数据面：P4（delivery 入库后点亮）——本期维持空态 */}
-      <Empty
-        description="暂无待审数据——点击「数据同步」从邮件提取系统拉取"
-        style={{ padding: '40px 0' }}
-      >
-        <Button type="link" onClick={onOpenSyncConfig}>未配置对接？前往「对接配置」</Button>
-      </Empty>
+      {/* 待审专题卡数据面（P4 点亮） */}
+      {cards.length === 0 ? (
+        <Empty
+          description="暂无待审数据——点击「数据同步」从邮件提取系统拉取"
+          style={{ padding: '40px 0' }}
+        >
+          <Button type="link" onClick={onOpenSyncConfig}>未配置对接？前往「对接配置」</Button>
+        </Empty>
+      ) : (
+        <Collapse
+          items={cards.map((t) => ({
+            key: t.topic_code,
+            label: (
+              <Space wrap>
+                <Tag color="blue">{t.topic_code}</Tag>
+                <strong>{t.topic_name}</strong>
+                <span>{t.email_count} 封</span>
+                <Tag>{t.confirm_status}</Tag>
+              </Space>
+            ),
+            children: (
+              <div>
+                <div style={{ marginBottom: 8 }}>最新动态：{t.latest_dynamic || '—'}</div>
+                {t.timelines.length === 0 ? (
+                  <Typography.Text type="secondary">暂无时间线</Typography.Text>
+                ) : (
+                  t.timelines.map((tl) => (
+                    <div
+                      key={tl.timeline_day}
+                      style={{ borderTop: '1px solid var(--glass-border, #eee)', padding: '6px 0' }}
+                    >
+                      <Space wrap>
+                        <Tag>{tl.timeline_day}</Tag>
+                        <span>{tl.timeline_summary || '—'}</span>
+                      </Space>
+                      <div style={{ color: 'var(--text-secondary, #888)' }}>
+                        {tl.key_owner ? `关键人：${tl.key_owner}` : ''}
+                        {tl.mail_subject ? ` ｜ 主题：${tl.mail_subject}` : ''}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            ),
+          }))}
+        />
+      )}
 
       <Collapse
         style={{ marginTop: 24 }}

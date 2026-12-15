@@ -27,7 +27,17 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import require_role
 from app.database import get_db
-from app.models import Project, SyncEndpoint, TopicMaster, User
+from app.models import (
+    DeliveryBatch,
+    DeliveryProject,
+    DeliveryProjectTimeline,
+    DeliveryTopic,
+    DeliveryTopicTimeline,
+    Project,
+    SyncEndpoint,
+    TopicMaster,
+    User,
+)
 from app.schemas.process_data import TopicMasterCreate, TopicMasterOut
 from app.schemas.sync_endpoint import SyncSendRequest, SyncSendResult
 from app.services.sync_endpoint_migration import ensure_migrated
@@ -267,4 +277,197 @@ def sync_send(
     if receipt.get("accepted") is not True:
         return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
                               error="收包端拒收（%s）：%s" % (receipt.get("code") or "code 未回显", receipt.get("reason") or "契约闸未过"))
-    return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt)
+    # S4 交付端点（P4 接入）：回执 accepted 后按 batch_id 拉 §9.8 两层 JSON 落 delivery_* 表。
+    # 拉取/落表失败不改写 ok——一段回执已 accepted；失败以 delivery_error 呈现（可重拉）。
+    delivery_summary = None
+    delivery_error = None
+    payload_d, err_d = _fetch_delivery(row, batch_id)
+    if err_d:
+        delivery_error = err_d
+    else:
+        try:
+            delivery_summary = _store_delivery(db, batch_id, payload_d)
+        except Exception as exc:  # noqa: BLE001 —— 契约闭合：落表异常回可读原因，不掀翻 ok
+            db.rollback()
+            delivery_error = "交付数据落表失败：%s: %s" % (exc.__class__.__name__, exc)
+    return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
+                          delivery=delivery_summary, delivery_error=delivery_error)
+
+
+def _fetch_delivery(row: SyncEndpoint, batch_id: str):
+    """S4 交付端点拉取：GET /api/platform/delivery/{batch_id}?platform_id&system_key。
+
+    返回 (payload|None, error|None)——所有异常折成可读原因，不裸抛。
+    """
+    url = "http://%s:%d/api/platform/delivery/%s" % (row.system_host, row.system_port, batch_id)
+    params = {"platform_id": row.platform_id, "system_key": row.system_key}
+    try:
+        resp = httpx.get(url, params=params, timeout=30.0)
+    except httpx.TimeoutException:
+        return None, "交付数据拉取超时（%s，30s 无响应）" % url
+    except httpx.HTTPError as exc:
+        return None, "无法连接交付端点 %s：%s" % (url, exc.__class__.__name__)
+    except Exception as exc:  # noqa: BLE001
+        return None, "交付数据拉取异常：%s: %s" % (exc.__class__.__name__, exc)
+    if resp.status_code != 200:
+        return None, "交付端点 HTTP %d：%s" % (resp.status_code, str(getattr(resp, "text", ""))[:200])
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None, "交付端点返回非 JSON（HTTP %d）" % resp.status_code
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None, "交付端点响应异常：%s" % str(payload)[:200]
+    return payload, None
+
+
+def _msg_ids(v):
+    """message_ids JSON 串 → list；取不出返回 []。"""
+    try:
+        out = json.loads(v or "[]")
+        return [str(x) for x in out] if isinstance(out, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _store_delivery(db: Session, batch_id: str, payload: dict) -> dict:
+    """交付 JSON 落 delivery_* 五表（同批重拉先清旧行——幂等）。"""
+    for model in (DeliveryProjectTimeline, DeliveryProject, DeliveryTopicTimeline, DeliveryTopic, DeliveryBatch):
+        db.query(model).filter(model.batch_id == batch_id).delete()
+    db.add(DeliveryBatch(batch_id=batch_id, delivered_at=str(payload.get("delivered_at") or "")))
+    n_p = n_t = n_pt = n_tt = 0
+    for p in payload.get("projects") or []:
+        tls = p.get("timelines") or []
+        mids = [str(x) for tl in tls for x in (tl.get("message_ids") or [])]
+        db.add(DeliveryProject(
+            batch_id=batch_id, project_no=str(p.get("project_no") or ""),
+            project_name=str(p.get("project_name") or ""),
+            platform_status=str(p.get("platform_status") or ""),
+            current_stage=str(p.get("current_stage") or ""),
+            latest_dynamic=str(p.get("latest_dynamic") or ""),
+            email_count=int(p.get("email_count") or 0),
+            message_ids=json.dumps(mids, ensure_ascii=False),
+        ))
+        n_p += 1
+        for tl in tls:
+            db.add(DeliveryProjectTimeline(
+                batch_id=batch_id, project_no=str(p.get("project_no") or ""),
+                timeline_day=str(tl.get("timeline_day") or ""),
+                timeline_summary=str(tl.get("timeline_summary") or ""),
+                key_owner=str(tl.get("key_owner") or ""),
+                mail_subject=str(tl.get("mail_subject") or ""),
+                message_ids=json.dumps([str(x) for x in (tl.get("message_ids") or [])], ensure_ascii=False),
+            ))
+            n_pt += 1
+    for t in payload.get("topics") or []:
+        tls = t.get("timelines") or []
+        mids = [str(x) for tl in tls for x in (tl.get("message_ids") or [])]
+        db.add(DeliveryTopic(
+            batch_id=batch_id, topic_code=str(t.get("topic_code") or ""),
+            topic_name=str(t.get("topic_name") or ""),
+            latest_dynamic=str(t.get("latest_dynamic") or ""),
+            email_count=int(t.get("email_count") or 0),
+            confirm_status=str(t.get("confirm_status") or "final"),
+            message_ids=json.dumps(mids, ensure_ascii=False),
+        ))
+        n_t += 1
+        for tl in tls:
+            db.add(DeliveryTopicTimeline(
+                batch_id=batch_id, topic_code=str(t.get("topic_code") or ""),
+                timeline_day=str(tl.get("timeline_day") or ""),
+                timeline_summary=str(tl.get("timeline_summary") or ""),
+                mail_subject=str(tl.get("mail_subject") or ""),
+                key_owner=str(tl.get("key_owner") or ""),
+                confirm_status=str(t.get("confirm_status") or "final"),
+                message_ids=json.dumps([str(x) for x in (tl.get("message_ids") or [])], ensure_ascii=False),
+            ))
+            n_tt += 1
+    db.commit()
+    return {"projects": n_p, "project_timelines": n_pt, "topics": n_t, "topic_timelines": n_tt}
+
+
+def _latest_delivery_batch(db: Session):
+    return db.scalars(select(DeliveryBatch).order_by(DeliveryBatch.id.desc())).first()
+
+
+def _project_timeline_out(t: DeliveryProjectTimeline) -> dict:
+    return {
+        "timeline_day": t.timeline_day, "timeline_summary": t.timeline_summary,
+        "key_owner": t.key_owner, "mail_subject": t.mail_subject,
+        "message_ids": _msg_ids(t.message_ids),
+        "decision": t.decision,
+        "decided_at": t.decided_at.isoformat() if t.decided_at else None,
+        "decided_by": t.decided_by,
+    }
+
+
+def _topic_timeline_out(t: DeliveryTopicTimeline) -> dict:
+    return {
+        "timeline_day": t.timeline_day, "timeline_summary": t.timeline_summary,
+        "mail_subject": t.mail_subject, "key_owner": t.key_owner,
+        "confirm_status": t.confirm_status,
+        "message_ids": _msg_ids(t.message_ids),
+        "decision": t.decision,
+        "decided_at": t.decided_at.isoformat() if t.decided_at else None,
+        "decided_by": t.decided_by,
+    }
+
+
+@router.get("/projects")
+def list_project_cards(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """待审项目卡数据（P4 点亮）：最新交付批次的 delivery_projects + timelines。"""
+    batch = _latest_delivery_batch(db)
+    if batch is None:
+        return {"batch_id": "", "delivered_at": "", "projects": []}
+    rows = list(db.scalars(select(DeliveryProject).where(DeliveryProject.batch_id == batch.batch_id)
+                           .order_by(DeliveryProject.id)))
+    tls = list(db.scalars(select(DeliveryProjectTimeline)
+                          .where(DeliveryProjectTimeline.batch_id == batch.batch_id)
+                          .order_by(DeliveryProjectTimeline.id)))
+    by_no: dict = {}
+    for t in tls:
+        by_no.setdefault(t.project_no, []).append(_project_timeline_out(t))
+    codes = [r.project_no for r in rows]
+    pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
+    out = []
+    for r in rows:
+        p = pmap.get(r.project_no)
+        out.append({
+            "project_no": r.project_no, "project_name": r.project_name,
+            "platform_status": r.platform_status, "current_stage": r.current_stage,
+            "latest_dynamic": r.latest_dynamic, "email_count": r.email_count,
+            "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
+            "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
+            "timelines": by_no.get(r.project_no, []),
+        })
+    return {"batch_id": batch.batch_id, "delivered_at": batch.delivered_at, "projects": out}
+
+
+@router.get("/topics")
+def list_topic_cards(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """待审专题卡数据（P4 点亮）：最新交付批次的 delivery_topics + timelines。"""
+    batch = _latest_delivery_batch(db)
+    if batch is None:
+        return {"batch_id": "", "delivered_at": "", "topics": []}
+    rows = list(db.scalars(select(DeliveryTopic).where(DeliveryTopic.batch_id == batch.batch_id)
+                           .order_by(DeliveryTopic.id)))
+    tls = list(db.scalars(select(DeliveryTopicTimeline)
+                          .where(DeliveryTopicTimeline.batch_id == batch.batch_id)
+                          .order_by(DeliveryTopicTimeline.id)))
+    by_code: dict = {}
+    for t in tls:
+        by_code.setdefault(t.topic_code, []).append(_topic_timeline_out(t))
+    out = []
+    for r in rows:
+        out.append({
+            "topic_code": r.topic_code, "topic_name": r.topic_name,
+            "latest_dynamic": r.latest_dynamic, "email_count": r.email_count,
+            "confirm_status": r.confirm_status,
+            "timelines": by_code.get(r.topic_code, []),
+        })
+    return {"batch_id": batch.batch_id, "delivered_at": batch.delivered_at, "topics": out}
