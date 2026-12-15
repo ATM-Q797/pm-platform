@@ -126,6 +126,11 @@ def test_process_data_admin_only(client, db_session):
         "topic_code": "x", "display_name": "x", "criteria_desc": "y"}).status_code == 403
     assert client.get("/api/process-data/projects").status_code == 403
     assert client.get("/api/process-data/topics").status_code == 403
+    assert client.get("/api/process-data/archive").status_code == 403
+    assert client.get("/api/process-data/export/decisions").status_code == 403
+    assert client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "x",
+        "timeline_day": "2026-12-14", "decision": "confirm"}).status_code == 403
 
 
 # ── P4 接入：S4 交付拉取落表 + 待审卡片接口 ──
@@ -212,4 +217,195 @@ def test_delivery_fetch_failure_keeps_ok_with_delivery_error(client, monkeypatch
     assert body["ok"] is True          # 一段回执已 accepted，不因交付拉取失败翻车
     assert body["delivery"] is None
     assert "无法连接" in body["delivery_error"]
+    assert client.get("/api/process-data/projects").json()["projects"] == []
+
+
+# ── P5 日级决策 + 决策库 + 决策回推.csv ──
+
+HEAD_DECISIONS = "message_id,item_type,target,decision,decided_at,decided_by,备注"
+
+
+def _seed_delivery(client, monkeypatch, payload=None):
+    """同步一次交付数据（mock 本机接口）；返回 (sync_send 回执, 捕获的 multipart body)。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-p5", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0}
+
+    class _Get:
+        status_code = 200
+        def json(self):
+            return payload or _delivery_payload()
+
+    captured = {}
+
+    def _post(url, content=None, headers=None, timeout=None):
+        captured["body"] = content or b""
+        return _Post()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _Get())
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    return body, captured
+
+
+def test_decision_confirm_flows_to_archive_and_card_disappears(client, monkeypatch):
+    """确认（项目行）：/projects 卡消失；/archive 只含已确认日（带确认人/时间）。"""
+    _seed_delivery(client, monkeypatch)
+    assert len(client.get("/api/process-data/projects").json()["projects"]) == 1
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    assert r.status_code == 200
+    assert r.json()["decided_by"] == "测试管理员"
+    assert client.get("/api/process-data/projects").json()["projects"] == []  # 全部日决策完 → 卡消失
+    arch = client.get("/api/process-data/archive").json()
+    assert len(arch["projects"]) == 1
+    p = arch["projects"][0]
+    assert p["project_no"] == "P-D1" and p["confirmed_by"] == "测试管理员"
+    assert p["timelines"][0]["decision"] == "confirm"
+    # 已决策日再裁 → 409（决策库只读，无改判）
+    r2 = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "reject"})
+    assert r2.status_code == 409
+
+
+def test_decision_topic_scope_auto_only(client, monkeypatch):
+    """专题行限 auto 日可裁：final 日 → 终态卡保留展示、裁 → 400；auto 日否决 → 卡消失且不入库。"""
+    payload = _delivery_payload()
+    payload["topics"][0]["confirm_status"] = "final"
+    _seed_delivery(client, monkeypatch, payload)
+    # 零可审日（终态）卡保留展示（设计 §2.2 状态来源）；按钮禁用由前端按 confirm_status 渲染
+    tp = client.get("/api/process-data/topics").json()["topics"]
+    assert len(tp) == 1 and tp[0]["confirm_status"] == "final"
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    assert r.status_code == 400 and "auto" in r.json()["detail"]
+
+    # auto 专题：否决 → 卡消失、不入决策库
+    _seed_delivery(client, monkeypatch)
+    r2 = client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-14", "decision": "reject"})
+    assert r2.status_code == 200
+    assert client.get("/api/process-data/topics").json()["topics"] == []
+    assert client.get("/api/process-data/archive").json()["topics"] == []
+
+
+def test_decision_project_reject_clears_card_without_archive(client, monkeypatch):
+    """项目行否决：该日清除、卡消失（全部日决策完）、不入决策库。"""
+    _seed_delivery(client, monkeypatch)
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "reject"})
+    assert r.status_code == 200
+    assert client.get("/api/process-data/projects").json()["projects"] == []
+    assert client.get("/api/process-data/archive").json()["projects"] == []
+
+
+def test_decision_no_batch_and_missing_day(client, monkeypatch):
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    assert r.status_code == 400  # 无交付数据
+    assert client.get("/api/process-data/archive").json() == {
+        "batch_id": "", "projects": [], "topics": []}
+    _seed_delivery(client, monkeypatch)
+    r2 = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2099-01-01", "decision": "confirm"})
+    assert r2.status_code == 404  # 缺日
+
+
+def test_decision_empty_message_ids_rejected(client, monkeypatch):
+    """该日无 message_id 可回推 → 400（不记账本、不产生永不下发却置 pushed 的账）。"""
+    payload = _delivery_payload()
+    payload["projects"][0]["timelines"][0]["message_ids"] = []
+    _seed_delivery(client, monkeypatch, payload)
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    assert r.status_code == 400 and "message_id" in r.json()["detail"]
+
+
+def test_topic_rejected_day_reappears_with_new_message_ids(client, monkeypatch, db_session):
+    """topic 否决 + 新批同日出现全新 message_ids → 不回填否决、回汇聚页待审，可再裁。"""
+    _seed_delivery(client, monkeypatch)
+    assert client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-14", "decision": "reject"}).status_code == 200
+    assert client.get("/api/process-data/topics").json()["topics"] == []
+
+    payload = _delivery_payload()
+    payload["topics"][0]["timelines"][0]["message_ids"] = ["m1", "m9"]  # 全新邮件 m9
+    _seed_delivery(client, monkeypatch, payload)
+    tp = client.get("/api/process-data/topics").json()["topics"]
+    assert len(tp) == 1
+    assert tp[0]["timelines"][0]["decision"] is None  # 未回填否决 → 待审
+    # 可再裁（账本键同 → upsert，message_ids 换成新批的）
+    r2 = client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    assert r2.status_code == 200
+    from app.models import AggregationDecision
+    row = db_session.query(AggregationDecision).filter_by(
+        target_type="topic", target_code="cert", timeline_day="2026-12-14").one()
+    assert row.decision == "confirm" and "m9" in row.message_ids
+
+
+def test_decisions_csv_generated_and_marked_pushed(client, monkeypatch, db_session):
+    """决策回推.csv：message_ids 展开 × adopt/reject，row_counts.decision 相等；accepted 后置 pushed。"""
+    _seed_delivery(client, monkeypatch)
+    client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-14", "decision": "reject"})
+
+    # 推送前预览口：pending 账本展开 3 行（项目 2 封 adopt + 专题 1 封 reject）
+    resp = client.get("/api/process-data/export/decisions")
+    assert resp.status_code == 200
+    assert resp.content.startswith(b"\xef\xbb\xbf")
+    text = resp.content.decode("utf-8-sig")
+    assert text.splitlines()[0] == HEAD_DECISIONS
+    assert "m1,project_link,P-D1,adopt" in text
+    assert "m2,project_link,P-D1,adopt" in text
+    assert "m1,topic,cert,reject" in text
+    assert len(text.strip().splitlines()) == 1 + 3
+
+    body2, captured = _seed_delivery(client, monkeypatch)
+    raw = captured["body"].decode("utf-8", "ignore")
+    assert "决策回推.csv" in raw and '"decision": 3' in raw  # row_counts.decision = 3
+    assert "m1,project_link,P-D1,adopt" in raw
+    assert "m1,topic,cert,reject" in raw
+
+    from app.models import AggregationDecision
+    rows = db_session.query(AggregationDecision).all()
+    assert len(rows) == 2
+    assert all(x.push_status == "pushed" for x in rows)
+    assert all(x.pushed_batch_id == body2["batch_id"] for x in rows)
+
+    # pushed 后再打包：决策回推.csv 回到只有表头（row_counts.decision=0）
+    _b3, cap3 = _seed_delivery(client, monkeypatch)
+    assert '"decision": 0' in cap3["body"].decode("utf-8", "ignore")
+    assert client.get("/api/process-data/export/decisions").content.decode("utf-8-sig").strip() == HEAD_DECISIONS
+
+
+def test_decision_backfilled_on_new_batch(client, monkeypatch):
+    """跨批合并：新批落表后按账本回填——已确认日直接落决策库，不回汇聚页。"""
+    _seed_delivery(client, monkeypatch)
+    client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    body2, _ = _seed_delivery(client, monkeypatch)
+    arch = client.get("/api/process-data/archive").json()
+    assert arch["batch_id"] == body2["batch_id"]
+    assert arch["projects"][0]["timelines"][0]["decision"] == "confirm"
     assert client.get("/api/process-data/projects").json()["projects"] == []

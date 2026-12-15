@@ -25,6 +25,7 @@ from app.models.delivery import (
     DeliveryTopic,
     DeliveryTopicTimeline,
 )
+from app.models.aggregation_decision import AggregationDecision
 
 __all__ = [
     "Resource",
@@ -54,4 +55,5 @@ __all__ = [
     "DeliveryProjectTimeline",
     "DeliveryTopic",
     "DeliveryTopicTimeline",
+    "AggregationDecision",
 ]

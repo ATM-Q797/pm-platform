@@ -5,14 +5,22 @@ import {
   createTopicMaster,
   listTopicCards,
   listTopicMaster,
+  submitDecision,
   type DeliveryTopicCard,
   type TopicMaster,
 } from '../../api/processData'
 
+/** 专题时间线行状态中文角标（非 auto 终态不可再裁——设计 §2.2 状态来源） */
+const TERMINAL_LABEL: Record<string, string> = {
+  final: '终态（不可再裁）',
+  local_confirmed: '本机已确认',
+  platform_confirmed: '平台已确认',
+  pending_local: '本机待审',
+}
+
 /**
- * 专题汇聚与审核（设计 §三）——P3 数据面：专题录入弹窗 + 主数据折叠区。
- * 待审专题卡 = P4 数据面（delivery 入库后点亮）；日级决策交互归 P5。
- * 录入落 topic_master 平台主数据（权威源），随下次同步包「专题清单.csv」下发本机。
+ * 专题汇聚与审核（设计 §三）——P3 数据面 + P5 日级决策：
+ * 专题行仅 confirm_status=auto 的日提供「确认」「否决」（终态日角标不可再裁）。
  */
 export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncConfig: () => void }) {
   const [form] = Form.useForm()
@@ -21,6 +29,7 @@ export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncCo
   const [modalOpen, setModalOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [cards, setCards] = useState<DeliveryTopicCard[]>([])
+  const [deciding, setDeciding] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setListLoading(true)
@@ -46,6 +55,20 @@ export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncCo
     load()
     loadCards()
   }, [load, loadCards])
+
+  const handleDecision = async (topicCode: string, day: string, decision: 'confirm' | 'reject') => {
+    if (deciding !== null) return
+    setDeciding(`${topicCode}|${day}|${decision}`)
+    try {
+      await submitDecision({ target_type: 'topic', target_code: topicCode, timeline_day: day, decision })
+      message.success(decision === 'confirm' ? '已确认 —— 该日转入决策库' : '已否决 —— 该日已清除')
+      loadCards()
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setDeciding(null)
+    }
+  }
 
   const openModal = () => {
     form.resetFields()
@@ -121,15 +144,50 @@ export default function TopicAggregationTab({ onOpenSyncConfig }: { onOpenSyncCo
                   t.timelines.map((tl) => (
                     <div
                       key={tl.timeline_day}
-                      style={{ borderTop: '1px solid var(--glass-border, #eee)', padding: '6px 0' }}
+                      style={{
+                        borderTop: '1px solid var(--glass-border, #eee)', padding: '6px 0',
+                        display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start',
+                      }}
                     >
-                      <Space wrap>
-                        <Tag>{tl.timeline_day}</Tag>
-                        <span>{tl.timeline_summary || '—'}</span>
-                      </Space>
-                      <div style={{ color: 'var(--text-secondary, #888)' }}>
-                        {tl.key_owner ? `关键人：${tl.key_owner}` : ''}
-                        {tl.mail_subject ? ` ｜ 主题：${tl.mail_subject}` : ''}
+                      <div>
+                        <Space wrap>
+                          <Tag>{tl.timeline_day}</Tag>
+                          <span>{tl.timeline_summary || '—'}</span>
+                        </Space>
+                        <div style={{ color: 'var(--text-secondary, #888)' }}>
+                          {tl.key_owner ? `关键人：${tl.key_owner}` : ''}
+                          {tl.mail_subject ? ` ｜ 主题：${tl.mail_subject}` : ''}
+                        </div>
+                      </div>
+                      <div style={{ whiteSpace: 'nowrap' }}>
+                        {tl.decision === 'confirm' ? (
+                          <Tag color="success">
+                            已确认 ✓ → 决策库{tl.decided_by ? ` · ${tl.decided_by}` : ''}
+                            {tl.decided_at ? ` ${tl.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
+                          </Tag>
+                        ) : tl.decision === 'reject' ? (
+                          <Tag color="error">
+                            已否决 ✕ 已清除{tl.decided_by ? ` · ${tl.decided_by}` : ''}
+                            {tl.decided_at ? ` ${tl.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
+                          </Tag>
+                        ) : tl.confirm_status === 'auto' ? (
+                          <Space>
+                            <Button size="small" type="primary"
+                              loading={deciding === `${t.topic_code}|${tl.timeline_day}|confirm`}
+                              disabled={deciding !== null}
+                              onClick={(e) => { e.stopPropagation(); handleDecision(t.topic_code, tl.timeline_day, 'confirm') }}>
+                              确认
+                            </Button>
+                            <Button size="small" danger
+                              loading={deciding === `${t.topic_code}|${tl.timeline_day}|reject`}
+                              disabled={deciding !== null}
+                              onClick={(e) => { e.stopPropagation(); handleDecision(t.topic_code, tl.timeline_day, 'reject') }}>
+                              否决
+                            </Button>
+                          </Space>
+                        ) : (
+                          <Tag>{TERMINAL_LABEL[tl.confirm_status ?? ''] ?? (tl.confirm_status || '终态')}</Tag>
+                        )}
                       </div>
                     </div>
                   ))

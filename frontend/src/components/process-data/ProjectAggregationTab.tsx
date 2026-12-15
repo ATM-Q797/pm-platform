@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Alert, Button, Collapse, Empty, Select, Space, Tag, Typography } from 'antd'
+import { Alert, Button, Collapse, Empty, Select, Space, Tag, Typography, message } from 'antd'
 import { CloudUploadOutlined, LinkOutlined, SyncOutlined } from '@ant-design/icons'
 import { listEndpoints, syncSend, type SyncEndpoint, type SyncSendResult } from '../../api/syncEndpoints'
-import { listProjectCards, type DeliveryProjectCard } from '../../api/processData'
+import { listProjectCards, submitDecision, type DeliveryProjectCard } from '../../api/processData'
 
 /**
- * 项目汇聚与审核（设计 §二 · P4 数据面）：
+ * 项目汇聚与审核（设计 §二 · P4 数据面 + P5 日级决策）：
  * 数据同步 = 组 5 文件包发本机 → 一段回执 → 拉 S4 交付端点（delivery_* 落表）→ 待审项目卡点亮。
- * 选定实例发包（用户口径②）；日级决策交互归 P5。
+ * 日行右侧「确认」「否决」→ 写账本；已决策行换角标；全部日决策完的卡从汇聚页消失。
  */
 export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSyncConfig: () => void }) {
   const [endpoints, setEndpoints] = useState<SyncEndpoint[]>([])
@@ -15,6 +15,7 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
   const [sending, setSending] = useState(false)
   const [result, setResult] = useState<SyncSendResult | null>(null)
   const [cards, setCards] = useState<DeliveryProjectCard[]>([])
+  const [deciding, setDeciding] = useState<string | null>(null)
 
   const loadEndpoints = useCallback(async () => {
     try {
@@ -39,6 +40,21 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
     loadEndpoints()
     loadCards()
   }, [loadEndpoints, loadCards])
+
+  const handleDecision = async (projectNo: string, day: string, decision: 'confirm' | 'reject') => {
+    const key = `${projectNo}|${day}|${decision}`
+    if (deciding !== null) return
+    setDeciding(key)
+    try {
+      await submitDecision({ target_type: 'project', target_code: projectNo, timeline_day: day, decision })
+      message.success(decision === 'confirm' ? '已确认 —— 该日转入决策库' : '已否决 —— 该日已清除')
+      loadCards()
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setDeciding(null)
+    }
+  }
 
   const handleSync = async () => {
     setSending(true)
@@ -150,15 +166,48 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
                   p.timelines.map((t) => (
                     <div
                       key={t.timeline_day}
-                      style={{ borderTop: '1px solid var(--glass-border, #eee)', padding: '6px 0' }}
+                      style={{
+                        borderTop: '1px solid var(--glass-border, #eee)', padding: '6px 0',
+                        display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start',
+                      }}
                     >
-                      <Space wrap>
-                        <Tag>{t.timeline_day}</Tag>
-                        <span>{t.timeline_summary || '—'}</span>
-                      </Space>
-                      <div style={{ color: 'var(--text-secondary, #888)' }}>
-                        {t.key_owner ? `关键人：${t.key_owner}` : ''}
-                        {t.mail_subject ? ` ｜ 主题：${t.mail_subject}` : ''}
+                      <div>
+                        <Space wrap>
+                          <Tag>{t.timeline_day}</Tag>
+                          <span>{t.timeline_summary || '—'}</span>
+                        </Space>
+                        <div style={{ color: 'var(--text-secondary, #888)' }}>
+                          {t.key_owner ? `关键人：${t.key_owner}` : ''}
+                          {t.mail_subject ? ` ｜ 主题：${t.mail_subject}` : ''}
+                        </div>
+                      </div>
+                      <div style={{ whiteSpace: 'nowrap' }}>
+                        {t.decision === 'confirm' ? (
+                          <Tag color="success">
+                            已确认 ✓ → 决策库{t.decided_by ? ` · ${t.decided_by}` : ''}
+                            {t.decided_at ? ` ${t.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
+                          </Tag>
+                        ) : t.decision === 'reject' ? (
+                          <Tag color="error">
+                            已否决 ✕ 已清除{t.decided_by ? ` · ${t.decided_by}` : ''}
+                            {t.decided_at ? ` ${t.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
+                          </Tag>
+                        ) : (
+                          <Space>
+                            <Button size="small" type="primary"
+                              loading={deciding === `${p.project_no}|${t.timeline_day}|confirm`}
+                              disabled={deciding !== null}
+                              onClick={(e) => { e.stopPropagation(); handleDecision(p.project_no, t.timeline_day, 'confirm') }}>
+                              确认
+                            </Button>
+                            <Button size="small" danger
+                              loading={deciding === `${p.project_no}|${t.timeline_day}|reject`}
+                              disabled={deciding !== null}
+                              onClick={(e) => { e.stopPropagation(); handleDecision(p.project_no, t.timeline_day, 'reject') }}>
+                              否决
+                            </Button>
+                          </Space>
+                        )}
                       </div>
                     </div>
                   ))

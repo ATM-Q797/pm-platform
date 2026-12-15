@@ -1,9 +1,18 @@
-"""项目过程数据汇聚的 Pydantic 模型（P2 导出 + P3 专题主数据批）。"""
+"""项目过程数据汇聚的 Pydantic 模型（P2 导出 + P3 专题主数据批 + P5 日级决策）。"""
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+class DecisionCreate(BaseModel):
+    """日级决策（设计 §2.3）：确认=confirm→决策库；否决=reject→清除不入库。"""
+    target_type: Literal["project", "topic"]
+    target_code: str = Field(min_length=1, max_length=64)
+    timeline_day: str = Field(min_length=1, max_length=16)
+    decision: Literal["confirm", "reject"]
 
 
 class TopicMasterOut(BaseModel):
