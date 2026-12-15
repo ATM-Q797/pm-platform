@@ -28,6 +28,13 @@ start.bat
 
 首次运行会自动创建虚拟环境、安装依赖。浏览器打开 `http://localhost:5173` 即可使用。
 
+**Windows 桌面一键入口（不依赖终端窗口）：**
+
+- 生成/重建桌面图标：`powershell -ExecutionPolicy Bypass -File scripts\make_desktop_shortcut.ps1` → 桌面「平台验证.lnk」。
+- 双击「平台验证」：`scripts/open_platform.vbs` 检查 8000/5173 端口，缺服务则用隐藏计划任务（`pm-api-dev` / `pm-web-dev`）拉起，就绪后打开 `http://localhost:5173`。
+- 自检（只确保服务、不开浏览器）：`cscript //nologo scripts\open_platform.vbs --no-browser`（退出码 0=就绪，1=未就绪；wscript 下失败会弹窗）。
+- 编码约束：`open_platform.vbs` 必须纯 ASCII（WSH 按 ANSI/GBK 读，UTF-8 中文会编译错）；`make_desktop_shortcut.ps1` 必须带 UTF-8 BOM（无 BOM 时 PowerShell 5.1 按 GBK 读，中文文件名乱码）。
+
 ### 手动启动（开发模式）
 
 #### 1. 启动后端
