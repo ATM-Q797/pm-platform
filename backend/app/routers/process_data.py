@@ -727,22 +727,37 @@ def list_archive(
                                 .where(DeliveryTopicTimeline.batch_id == batch.batch_id,
                                        DeliveryTopicTimeline.decision == "confirm")
                                 .order_by(DeliveryTopicTimeline.id)))
+    # 全行索引（批 #71，用户两问②）：local_confirmed 卡无 confirm 日，时间线从这里取
+    topic_tls_all: dict = {}
+    for t in db.scalars(select(DeliveryTopicTimeline)
+                        .where(DeliveryTopicTimeline.batch_id == batch.batch_id)
+                        .order_by(DeliveryTopicTimeline.id)):
+        topic_tls_all.setdefault(t.topic_code, []).append(t)
     by_code: dict = {}
     for t in topic_tls:
         by_code.setdefault(t.topic_code, []).append(_topic_timeline_out(t))
     topics = []
     for r in topic_rows:
         days = by_code.get(r.topic_code)
-        if not days:
+        # 本机确认卡（批 #71，用户两问②）：local_confirmed 终态不经平台决策、无 confirm 日，
+        # 但属「已确认数据」（设计 §四决策库定位）——入决策库展示（角标「系统端已人工审核通过」）；
+        # 此前 #69 口径界定为两侧均不显示，专题信息在平台无任何可见面。
+        local_card = (r.confirm_status == "local_confirmed") and not days
+        if not days and not local_card:
             continue
-        latest = max(days, key=lambda x: x.get("decided_at") or "")
+        if local_card:
+            days = [_topic_timeline_out(t) for t in topic_tls_all.get(r.topic_code, [])]
+            confirmed_by = confirmed_at = None
+        else:
+            latest = max(days, key=lambda x: x.get("decided_at") or "")
+            confirmed_by, confirmed_at = latest.get("decided_by"), latest.get("decided_at")
         _rows, dyn = _clean_reject_display(days, r.latest_dynamic,
                                           has_reject=("topic", r.topic_code) in rej_targets)
         topics.append({
             "topic_code": r.topic_code, "topic_name": r.topic_name,
             "latest_dynamic": dyn, "email_count": r.email_count,
             "confirm_status": r.confirm_status,
-            "confirmed_by": latest.get("decided_by"), "confirmed_at": latest.get("decided_at"),
+            "confirmed_by": confirmed_by, "confirmed_at": confirmed_at,
             "timelines": _rows,
         })
     return {"batch_id": batch.batch_id, "projects": projects, "topics": topics}

@@ -105,7 +105,12 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
           message={
             `同步完成 · 批次 ${result.batch_id} · 目标 ${result.endpoint} · ` +
             `新增 ${Number(result.receipt.added ?? 0)} · 变更 ${Number(result.receipt.updated ?? 0)} · 删除 ${Number(result.receipt.deleted ?? 0)}` +
-            (result.delivery ? ` · 交付入库 项目 ${result.delivery.projects} / 专题 ${result.delivery.topics}` : '') +
+            (result.delivery
+              ? (result.delivery.skipped
+                  ? ` · ${result.delivery.reason || '本地无新增（增量门跳过拉取）'}` +
+                    (result.delivery.kept_batch_id ? `（保留批次 ${result.delivery.kept_batch_id}）` : '')
+                  : ` · 交付入库 项目 ${result.delivery.projects ?? 0} / 专题 ${result.delivery.topics ?? 0}`)
+              : '') +
             (result.receipt.warning ? ` · ⚠ ${result.receipt.warning}` : '')
           }
           description={result.receipt.reason ? String(result.receipt.reason) : undefined}

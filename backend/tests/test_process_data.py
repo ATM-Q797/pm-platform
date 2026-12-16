@@ -500,3 +500,18 @@ def test_reject_ledger_keeps_dynamic_clean_after_row_disappears(client, monkeypa
     tp = client.get("/api/process-data/topics").json()["topics"][0]
     assert "被否决信息残留动态" not in tp["latest_dynamic"]
     assert tp["latest_dynamic"] == "新日摘要"  # 无可见否决行也按账本重建
+
+
+def test_local_confirmed_topic_card_in_archive(client, monkeypatch):
+    """本机确认专题（local_confirmed，无平台 confirm 日）入决策库展示（批 #71，用户两问②）；
+    /topics 汇聚页仍退场（#69 无待审日即退场）；平台确认卡照旧。"""
+    payload = _delivery_payload()
+    payload["topics"][0]["confirm_status"] = "local_confirmed"
+    _seed_delivery(client, monkeypatch, payload)
+    assert client.get("/api/process-data/topics").json()["topics"] == []
+    arch = client.get("/api/process-data/archive").json()
+    assert len(arch["topics"]) == 1
+    card = arch["topics"][0]
+    assert card["confirm_status"] == "local_confirmed"
+    assert card["confirmed_by"] is None and card["confirmed_at"] is None
+    assert card["timelines"] and card["timelines"][0]["timeline_day"] == "2026-12-14"

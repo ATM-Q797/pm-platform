@@ -13,7 +13,7 @@ import {
 /** 专题时间线行状态中文角标（非 auto 终态不可再裁——设计 §2.2 状态来源） */
 const TERMINAL_LABEL: Record<string, string> = {
   final: '终态（不可再裁）',
-  local_confirmed: '本机已确认',
+  local_confirmed: '系统端已人工审核通过',
   platform_confirmed: '平台已确认',
   pending_local: '本机待审',
 }

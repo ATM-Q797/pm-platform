@@ -42,12 +42,18 @@ export interface SyncSendResult {
     [k: string]: unknown
   }
   error?: string | null
-  /** P4 接入：S4 交付数据落表摘要（sync_send 拉取 delivery 端点后） */
+  /** P4 接入：S4 交付数据落表摘要（sync_send 拉取 delivery 端点后）；
+   *  增量门跳过态（批 #71，用户裁定②「本地无新增则不覆盖重拉」）：skipped=no_new_data + 保留批次号 */
   delivery?: {
-    projects: number
-    project_timelines: number
-    topics: number
-    topic_timelines: number
+    /** 落表计数（跳过态不带这四键——增量门 no_new_data 时后端只回 skipped/reason/kept_batch_id） */
+    projects?: number
+    project_timelines?: number
+    topics?: number
+    topic_timelines?: number
+    /** 增量门跳过态：no_new_data */
+    skipped?: string
+    reason?: string
+    kept_batch_id?: string
   } | null
   delivery_error?: string | null
 }

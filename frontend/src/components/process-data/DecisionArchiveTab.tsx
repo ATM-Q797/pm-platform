@@ -125,10 +125,14 @@ export default function DecisionArchiveTab({ onOpenSyncConfig }: { onOpenSyncCon
                   <Tag color="blue">{t.topic_code}</Tag>
                   <strong>{t.topic_name}</strong>
                   <span>{t.email_count} 封</span>
-                  <Tag color="success">
-                    确认人：{t.confirmed_by || '—'}
-                    {t.confirmed_at ? ` · ${t.confirmed_at.replace('T', ' ').slice(0, 16)}` : ''}
-                  </Tag>
+                  {t.confirm_status === 'local_confirmed' ? (
+                    <Tag color="geekblue">系统端已人工审核通过</Tag>
+                  ) : (
+                    <Tag color="success">
+                      确认人：{t.confirmed_by || '—'}
+                      {t.confirmed_at ? ` · ${t.confirmed_at.replace('T', ' ').slice(0, 16)}` : ''}
+                    </Tag>
+                  )}
                 </Space>
               ),
               children: (
@@ -142,10 +146,21 @@ export default function DecisionArchiveTab({ onOpenSyncConfig }: { onOpenSyncCon
                       <Space wrap>
                         <Tag>{tl.timeline_day}</Tag>
                         <span>{tl.timeline_summary || '—'}</span>
-                        <Tag color="success">
-                          已确认{tl.decided_by ? ` · ${tl.decided_by}` : ''}
-                          {tl.decided_at ? ` ${tl.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
-                        </Tag>
+                        {tl.decision === 'confirm' ? (
+                          <Tag color="success">
+                            已确认{tl.decided_by ? ` · ${tl.decided_by}` : ''}
+                            {tl.decided_at ? ` ${tl.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
+                          </Tag>
+                        ) : tl.decision === 'reject' ? (
+                          <Tag color="error">
+                            已否决{tl.decided_by ? ` · ${tl.decided_by}` : ''}
+                            {tl.decided_at ? ` ${tl.decided_at.replace('T', ' ').slice(0, 16)}` : ''}
+                          </Tag>
+                        ) : t.confirm_status === 'local_confirmed' ? (
+                          <Tag color="geekblue">系统端已人工审核通过</Tag>
+                        ) : (
+                          <Tag>—</Tag>
+                        )}
                       </Space>
                       <div style={{ color: 'var(--text-secondary, #888)' }}>
                         {tl.key_owner ? `关键人：${tl.key_owner}` : ''}
