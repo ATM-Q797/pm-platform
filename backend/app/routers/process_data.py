@@ -603,9 +603,10 @@ def list_topic_cards(
     for r in rows:
         tls_out = by_code.get(r.topic_code, [])
         # 可审日 = confirm_status=auto 的日（交付面 confirm_status 为专题级——协议 §十 timelines[] 无日级字段）；
-        # 有可审日且全部决策完 → 卡从汇聚页消失（设计 §2.2 交互）；零可审日（终态）卡保留展示（§2.2 状态来源）。
+        # 无待审日即退场（用户 2026-12-16 ③裁定「审核中内容是我已经确认过的，按规则不应该显示在这」）：
+        # 零可审日的终态卡与「全部可审日已决策」同口径消失（设计 §2.2 交互）——确认日已在决策库展示。
         reviewable = [t for t in tls_out if t.get("confirm_status") == "auto"]
-        if reviewable and not any(t["decision"] is None for t in reviewable):
+        if not any(t["decision"] is None for t in reviewable):
             continue
         tls_out, dyn = _clean_reject_display(tls_out, r.latest_dynamic,
                                             has_reject=("topic", r.topic_code) in rej_targets)  # 否决出清（2026-12-16 ③）

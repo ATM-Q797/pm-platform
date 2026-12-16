@@ -276,13 +276,15 @@ def test_decision_confirm_flows_to_archive_and_card_disappears(client, monkeypat
 
 
 def test_decision_topic_scope_auto_only(client, monkeypatch):
-    """专题行限 auto 日可裁：final 日 → 终态卡保留展示、裁 → 400；auto 日否决 → 卡消失且不入库。"""
+    """专题行限 auto 日可裁：final 日裁 → 400；终态卡无待审日即退场（用户 2026-12-16 ③裁定）；
+    auto 日否决 → 卡消失且不入库。"""
     payload = _delivery_payload()
     payload["topics"][0]["confirm_status"] = "final"
     _seed_delivery(client, monkeypatch, payload)
-    # 零可审日（终态）卡保留展示（设计 §2.2 状态来源）；按钮禁用由前端按 confirm_status 渲染
+    # 终态卡无待审日 → 从汇聚页消失（用户 2026-12-16 ③「审核中内容是我已经确认过的，
+    # 按规则不应该显示在这」——已确认内容在决策库展示，不挂审核中）
     tp = client.get("/api/process-data/topics").json()["topics"]
-    assert len(tp) == 1 and tp[0]["confirm_status"] == "final"
+    assert tp == []
     r = client.post("/api/process-data/decisions", json={
         "target_type": "topic", "target_code": "cert",
         "timeline_day": "2026-12-14", "decision": "confirm"})
