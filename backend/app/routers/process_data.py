@@ -45,6 +45,8 @@ from app.services.sync_endpoint_migration import ensure_migrated
 
 router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"])
 
+_FP_READY: set = set()   # source_fingerprint 列已确认的 bind（_ensure_fp_column 幂等记忆）
+
 # 协议 §三 包契约表头（列名与列序逐字一致——inbound.HEAD_CONTRACT 同源）
 HEAD_PROJECTS = ["project_no", "category", "name", "owner", "market",
                  "plan_start", "plan_end", "platform_status", "stage_no"]
@@ -285,6 +287,16 @@ def sync_send(
             d.push_status = "pushed"
             d.pushed_batch_id = batch_id
         db.commit()
+    # 增量门（用户 2026-12-16 ②「本地端无新增则不覆盖重拉」）：回执源指纹与最近落表指纹相同
+    # → 不拉不覆盖，平台既有交付数据（含已提取摘要）不被本机降级重算污染；
+    # 指纹随源输入变化（新邮件/挂接/决策执行），摘要重算不改指纹。
+    fp = str(receipt.get("source_fingerprint") or "")
+    latest = _latest_delivery_batch(db)
+    if fp and latest is not None and (latest.source_fingerprint or "") == fp:
+        return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
+                              delivery={"skipped": "no_new_data",
+                                        "reason": "本地无新增（源指纹未变）——不覆盖重拉，保留既有交付数据",
+                                        "kept_batch_id": latest.batch_id})
     # S4 交付端点（P4 接入）：回执 accepted 后按 batch_id 拉 §9.8 两层 JSON 落 delivery_* 表。
     # 拉取/落表失败不改写 ok——一段回执已 accepted；失败以 delivery_error 呈现（可重拉）。
     delivery_summary = None
@@ -294,7 +306,7 @@ def sync_send(
         delivery_error = err_d
     else:
         try:
-            delivery_summary = _store_delivery(db, batch_id, payload_d)
+            delivery_summary = _store_delivery(db, batch_id, payload_d, source_fingerprint=fp)
         except Exception as exc:  # noqa: BLE001 —— 契约闭合：落表异常回可读原因，不掀翻 ok
             db.rollback()
             delivery_error = "交付数据落表失败：%s: %s" % (exc.__class__.__name__, exc)
@@ -337,11 +349,16 @@ def _msg_ids(v):
         return []
 
 
-def _store_delivery(db: Session, batch_id: str, payload: dict) -> dict:
-    """交付 JSON 落 delivery_* 五表（同批重拉先清旧行——幂等）。"""
+def _store_delivery(db: Session, batch_id: str, payload: dict, source_fingerprint: str = "") -> dict:
+    """交付 JSON 落 delivery_* 五表（同批重拉先清旧行——幂等）。
+
+    source_fingerprint = 本地源指纹（增量门判据，见 sync_send）：payload 自带优先、回执兜底。
+    """
+    _ensure_fp_column(db)
     for model in (DeliveryProjectTimeline, DeliveryProject, DeliveryTopicTimeline, DeliveryTopic, DeliveryBatch):
         db.query(model).filter(model.batch_id == batch_id).delete()
-    db.add(DeliveryBatch(batch_id=batch_id, delivered_at=str(payload.get("delivered_at") or "")))
+    db.add(DeliveryBatch(batch_id=batch_id, delivered_at=str(payload.get("delivered_at") or ""),
+                         source_fingerprint=str(payload.get("source_fingerprint") or source_fingerprint or "")))
     n_p = n_t = n_pt = n_tt = 0
     for p in payload.get("projects") or []:
         tls = p.get("timelines") or []
@@ -450,7 +467,54 @@ def _backfill_decisions(db: Session, batch_id: str) -> None:
 
 
 def _latest_delivery_batch(db: Session):
+    _ensure_fp_column(db)
     return db.scalars(select(DeliveryBatch).order_by(DeliveryBatch.id.desc())).first()
+
+
+def _ensure_fp_column(db: Session) -> None:
+    """source_fingerprint 列存在性（存量库 ALTER 兜底；测试库 create_all 自带列）。
+    幂等：按 bind 记忆已确认过的连接目标。"""
+    bind = db.get_bind()
+    key = id(bind)
+    if key in _FP_READY:
+        return
+    from sqlalchemy import inspect, text
+    cols = [c["name"] for c in inspect(bind).get_columns("delivery_batches")]
+    if "source_fingerprint" not in cols:
+        db.execute(text("ALTER TABLE delivery_batches ADD COLUMN source_fingerprint VARCHAR(64) NOT NULL DEFAULT ''"))
+        db.commit()
+    _FP_READY.add(key)
+
+
+def _reject_targets(db: Session) -> set:
+    """账本里有 reject 记录的 (target_type, target_code) 集——被否决日的行随下批消失后，
+    卡是否含被拒内容仍须由此判定（否决出清 2026-12-16 ③ 的账本感知面）。"""
+    return {(d.target_type, d.target_code) for d in db.scalars(
+        select(AggregationDecision).where(AggregationDecision.decision == "reject"))}
+
+
+def _clean_reject_display(rows: list, latest_dynamic: str, has_reject: bool = False):
+    """否决出清（用户 2026-12-16 ③「否决的数据不要再在专题内或项目内的最新动态显示」）。
+
+    否决日行内容不上屏（decision=reject 行清 summary/subject/owner，决策角标仍显）；
+    有否决的卡（可见否决行 ∥ 账本 reject 记录）「最新动态」取最新未否决日单句（不拼接多日——
+    形态对齐原单日摘要，自由文本无法摘除被拒片段，重建是唯一可靠口径）；无否决卡原样返回。
+    """
+    if not has_reject and not any(r.get("decision") == "reject" for r in rows):
+        return rows, latest_dynamic
+    out = []
+    for r in rows:
+        if r.get("decision") == "reject":
+            r = dict(r)
+            r["timeline_summary"] = ""
+            r["mail_subject"] = ""
+            r["key_owner"] = ""
+        out.append(r)
+    keep = [r for r in rows if r.get("decision") != "reject"]
+    # 形态对齐原 latest_dynamic（单日摘要）：取最新一个未否决日，不拼接多日（评审 round1 #1）
+    newest = max((r for r in keep if r.get("timeline_summary")),
+                 key=lambda x: x.get("timeline_day") or "", default=None)
+    return out, (newest.get("timeline_summary") if newest else "")
 
 
 def _project_timeline_out(t: DeliveryProjectTimeline) -> dict:
@@ -493,6 +557,7 @@ def list_project_cards(
     by_no: dict = {}
     for t in tls:
         by_no.setdefault(t.project_no, []).append(_project_timeline_out(t))
+    rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）
     codes = [r.project_no for r in rows]
     pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
     out = []
@@ -503,10 +568,12 @@ def list_project_cards(
         if tls_out and not any(t["decision"] is None for t in tls_out):
             continue
         p = pmap.get(r.project_no)
+        tls_out, dyn = _clean_reject_display(tls_out, r.latest_dynamic,
+                                            has_reject=("project", r.project_no) in rej_targets)  # 否决出清（2026-12-16 ③）
         out.append({
             "project_no": r.project_no, "project_name": r.project_name,
             "platform_status": r.platform_status, "current_stage": r.current_stage,
-            "latest_dynamic": r.latest_dynamic, "email_count": r.email_count,
+            "latest_dynamic": dyn, "email_count": r.email_count,
             "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
             "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
             "timelines": tls_out,
@@ -531,6 +598,7 @@ def list_topic_cards(
     by_code: dict = {}
     for t in tls:
         by_code.setdefault(t.topic_code, []).append(_topic_timeline_out(t))
+    rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）
     out = []
     for r in rows:
         tls_out = by_code.get(r.topic_code, [])
@@ -539,9 +607,11 @@ def list_topic_cards(
         reviewable = [t for t in tls_out if t.get("confirm_status") == "auto"]
         if reviewable and not any(t["decision"] is None for t in reviewable):
             continue
+        tls_out, dyn = _clean_reject_display(tls_out, r.latest_dynamic,
+                                            has_reject=("topic", r.topic_code) in rej_targets)  # 否决出清（2026-12-16 ③）
         out.append({
             "topic_code": r.topic_code, "topic_name": r.topic_name,
-            "latest_dynamic": r.latest_dynamic, "email_count": r.email_count,
+            "latest_dynamic": dyn, "email_count": r.email_count,
             "confirm_status": r.confirm_status,
             "timelines": tls_out,
         })
@@ -629,6 +699,7 @@ def list_archive(
     by_no: dict = {}
     for t in proj_tls:
         by_no.setdefault(t.project_no, []).append(_project_timeline_out(t))
+    rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）：决策库卡最新动态同口径重建
     codes = [r.project_no for r in proj_rows if r.project_no in by_no]
     pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
     projects = []
@@ -638,14 +709,16 @@ def list_archive(
             continue
         p = pmap.get(r.project_no)
         latest = max(days, key=lambda x: x.get("decided_at") or "")
+        _rows, dyn = _clean_reject_display(days, r.latest_dynamic,
+                                          has_reject=("project", r.project_no) in rej_targets)
         projects.append({
             "project_no": r.project_no, "project_name": r.project_name,
             "platform_status": r.platform_status, "current_stage": r.current_stage,
-            "latest_dynamic": r.latest_dynamic, "email_count": r.email_count,
+            "latest_dynamic": dyn, "email_count": r.email_count,
             "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
             "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
             "confirmed_by": latest.get("decided_by"), "confirmed_at": latest.get("decided_at"),
-            "timelines": days,
+            "timelines": _rows,
         })
     topic_rows = list(db.scalars(select(DeliveryTopic).where(DeliveryTopic.batch_id == batch.batch_id)
                                  .order_by(DeliveryTopic.id)))
@@ -662,12 +735,14 @@ def list_archive(
         if not days:
             continue
         latest = max(days, key=lambda x: x.get("decided_at") or "")
+        _rows, dyn = _clean_reject_display(days, r.latest_dynamic,
+                                          has_reject=("topic", r.topic_code) in rej_targets)
         topics.append({
             "topic_code": r.topic_code, "topic_name": r.topic_name,
-            "latest_dynamic": r.latest_dynamic, "email_count": r.email_count,
+            "latest_dynamic": dyn, "email_count": r.email_count,
             "confirm_status": r.confirm_status,
             "confirmed_by": latest.get("decided_by"), "confirmed_at": latest.get("decided_at"),
-            "timelines": days,
+            "timelines": _rows,
         })
     return {"batch_id": batch.batch_id, "projects": projects, "topics": topics}
 

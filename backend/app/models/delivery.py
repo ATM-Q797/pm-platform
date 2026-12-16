@@ -21,6 +21,7 @@ class DeliveryBatch(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     batch_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     delivered_at: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    source_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="")  # 增量门判据（2026-12-16 ②）
     created_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.now)
 
 

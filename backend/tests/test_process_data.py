@@ -409,3 +409,92 @@ def test_decision_backfilled_on_new_batch(client, monkeypatch):
     assert arch["batch_id"] == body2["batch_id"]
     assert arch["projects"][0]["timelines"][0]["decision"] == "confirm"
     assert client.get("/api/process-data/projects").json()["projects"] == []
+
+
+# ── 批 #68：增量门（②）+ 否决出清（③）──
+
+def test_sync_send_incremental_gate_skips_when_no_new_source(client, monkeypatch):
+    """增量门（用户 2026-12-16 ②）：源指纹未变 → 不拉不覆盖，保留既有交付数据；
+    指纹变化 → 重新拉取覆盖。摘要重算不改指纹（回执 fingerprint 为判据）。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-gate", "system_host": "127.0.0.1", "system_port": 8765})
+    gets = []
+    state = {"fp": "fp-1"}
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "source_fingerprint": state["fp"]}
+
+    def _get(url, params=None, timeout=None):
+        gets.append(url)
+        class _G:
+            status_code = 200
+            def json(self):
+                return _delivery_payload()
+        return _G()
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Post())
+    monkeypatch.setattr(pd.httpx, "get", _get)
+    body1 = client.post("/api/process-data/sync-send", json={}).json()
+    assert body1["ok"] is True and body1["delivery"]["projects"] == 1
+    assert len(gets) == 1  # 首次拉取落表
+
+    body2 = client.post("/api/process-data/sync-send", json={}).json()
+    assert body2["ok"] is True
+    assert body2["delivery"]["skipped"] == "no_new_data"
+    assert body2["delivery"]["kept_batch_id"] == body1["batch_id"]
+    assert len(gets) == 1  # 未再拉（不覆盖重拉）
+    pj = client.get("/api/process-data/projects").json()
+    assert pj["batch_id"] == body1["batch_id"]  # 既有批未被覆盖
+
+    state["fp"] = "fp-2"  # 本地有新增 → 门放行
+    body3 = client.post("/api/process-data/sync-send", json={}).json()
+    assert body3["delivery"]["projects"] == 1
+    assert len(gets) == 2
+    assert client.get("/api/process-data/projects").json()["batch_id"] == body3["batch_id"]
+
+
+def test_reject_display_cleans_rows_and_rebuilds_latest_dynamic(client, monkeypatch):
+    """否决出清（用户 2026-12-16 ③）：否决日行清内容（角标仍显），
+    有否决的卡「最新动态」取最新未否决日单句（不拼接多日——形态对齐原摘要，评审 round1 #1）。"""
+    payload = _delivery_payload()
+    payload["topics"][0]["latest_dynamic"] = "被否决信息残留动态"
+    payload["topics"][0]["timelines"] = [
+        {"timeline_day": "2026-12-15", "timeline_summary": "最新正常日摘要", "mail_subject": "s3",
+         "key_owner": "张三", "message_ids": ["m3"]},
+        {"timeline_day": "2026-12-14", "timeline_summary": "正常日摘要", "mail_subject": "s1",
+         "key_owner": "李四", "message_ids": ["m1"]},
+        {"timeline_day": "2026-12-13", "timeline_summary": "被否决日摘要", "mail_subject": "s2",
+         "key_owner": "王五", "message_ids": ["m9"]},
+    ]
+    _seed_delivery(client, monkeypatch, payload)
+    assert client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-13", "decision": "reject"}).status_code == 200
+    tp = client.get("/api/process-data/topics").json()["topics"][0]
+    rows = {t["timeline_day"]: t for t in tp["timelines"]}
+    assert rows["2026-12-13"]["timeline_summary"] == "" and rows["2026-12-13"]["mail_subject"] == ""
+    assert rows["2026-12-14"]["timeline_summary"] == "正常日摘要"
+    assert "被否决信息残留动态" not in tp["latest_dynamic"]
+    assert tp["latest_dynamic"] == "最新正常日摘要"  # 多未否决日只取最新单句，不拼接
+
+
+def test_reject_ledger_keeps_dynamic_clean_after_row_disappears(client, monkeypatch):
+    """账本感知：被否决日的行随下批消失后（本机已摘链），卡最新动态仍由未否决日重建——
+    不回带被否决内容（2026-12-16 ③ 的账本感知面）。"""
+    _seed_delivery(client, monkeypatch)
+    assert client.post("/api/process-data/decisions", json={
+        "target_type": "topic", "target_code": "cert",
+        "timeline_day": "2026-12-14", "decision": "reject"}).status_code == 200
+    payload = _delivery_payload()
+    payload["topics"][0]["latest_dynamic"] = "被否决信息残留动态"
+    payload["topics"][0]["timelines"] = [
+        {"timeline_day": "2026-12-15", "timeline_summary": "新日摘要", "mail_subject": "s3",
+         "key_owner": "张三", "message_ids": ["m3"]}]
+    _seed_delivery(client, monkeypatch, payload)
+    tp = client.get("/api/process-data/topics").json()["topics"][0]
+    assert "被否决信息残留动态" not in tp["latest_dynamic"]
+    assert tp["latest_dynamic"] == "新日摘要"  # 无可见否决行也按账本重建
