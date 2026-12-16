@@ -22,6 +22,7 @@ from app.models.delivery import (
     DeliveryBatch,
     DeliveryProject,
     DeliveryProjectTimeline,
+    DeliveryRemoval,
     DeliveryTopic,
     DeliveryTopicTimeline,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "DeliveryBatch",
     "DeliveryProject",
     "DeliveryProjectTimeline",
+    "DeliveryRemoval",
     "DeliveryTopic",
     "DeliveryTopicTimeline",
     "AggregationDecision",

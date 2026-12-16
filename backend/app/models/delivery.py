@@ -93,3 +93,22 @@ class DeliveryTopicTimeline(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.now)
+
+
+class DeliveryRemoval(Base):
+    """退出事件账本（批 #72 §5.2 / 协议档 §十）：append-only，退出事实持久，不随查询重算。
+
+    增量包 `removed` 字段落此；合并查询层按复活语义排除（delivery_current.removed_codes）——
+    removed 且其后无任何新批次交付行才排除，项目翻案重开随新批重新交付即恢复可见；
+    历史批次行零删除（批次账本语义保留）。entity 现行仅 'project'（专题行保留制，无专题 removed）。
+    无独立种子写入者（round-4 设计同步取代旧 seed 方案）：首个水位纪元交付包（base_batch 空）
+    的 removed[] 载入现行 done 集，经同一 removed 通道落账吸收（设计档 §5.1 / §1 被否备选第四条）。
+    """
+    __tablename__ = "delivery_removals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, default="")
+    entity: Mapped[str] = mapped_column(String(16), nullable=False, default="project")
+    code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)   # project_no
+    removed_at: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.now)

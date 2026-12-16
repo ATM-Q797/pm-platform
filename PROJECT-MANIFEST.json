@@ -6,7 +6,9 @@
     "specs": "docs/requirements/specs",
     "design": "docs/design",
     "modules": "docs/design/modules",
-    "batches": "docs/batches"
+    "batches": "docs/batches",
+    "standards": null,
+    "manuals": "docs/manuals"
   },
   "codePaths": [
     "src"
@@ -15,6 +17,10 @@
     "codeExtensions": [],
     "docExtensions": [],
     "excludePaths": [],
-    "publicRepos": []
+    "docCheckExcludePaths": [],
+    "publicRepos": [],
+    "writableRepos": [
+      "D:/project/需求对标信息汇总及进度周报"
+    ]
   }
 }

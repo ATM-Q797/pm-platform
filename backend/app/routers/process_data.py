@@ -32,6 +32,7 @@ from app.models import (
     DeliveryBatch,
     DeliveryProject,
     DeliveryProjectTimeline,
+    DeliveryRemoval,
     DeliveryTopic,
     DeliveryTopicTimeline,
     Project,
@@ -41,6 +42,7 @@ from app.models import (
 )
 from app.schemas.process_data import DecisionCreate, TopicMasterCreate, TopicMasterOut
 from app.schemas.sync_endpoint import SyncSendRequest, SyncSendResult
+from app.services import delivery_current
 from app.services.sync_endpoint_migration import ensure_migrated
 
 router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"])
@@ -307,6 +309,28 @@ def sync_send(
     else:
         try:
             delivery_summary = _store_delivery(db, batch_id, payload_d, source_fingerprint=fp)
+            # S4-ack（批 #72 §5.1 / 协议档 §十）：落库 commit 成功后回调本机交付确认——
+            # 本机据此推进交付水位（delivery:last_batch + 逐 item 指纹）；
+            # 无 ACK = 本机水位不推进，下次交付退化为全量包（合并幂等，安全侧）。
+            # 回调失败不掀翻本次交付（已落库，delivery_error 呈现即可重拉）。
+            try:
+                # S4-ack 请求体 = JSON {"platform_id","system_key","batch_id"}（协议档 §十；
+                # 本机 handle_delivery_ack 按 JSON 解析 + E1001 身份闸）
+                ack_resp = httpx.post(
+                    "http://%s:%d/api/platform/delivery-ack" % (row.system_host, row.system_port),
+                    json={"platform_id": row.platform_id, "system_key": row.system_key,
+                          "batch_id": batch_id},
+                    timeout=30.0)
+                ack_obj = ack_resp.json() if getattr(ack_resp, "status_code", 0) == 200 else {}
+                if ack_obj.get("ok") is not True:
+                    # ACK 未确认 ≠ 本次交付失败：数据已落库；本机水位不推进 → 下次交付退化为
+                    # 全量包（合并幂等，安全侧，协议档 §十失败语义）。不写 delivery_error
+                    # （那会让操作员把安全侧退化误读成数据事故），仅打印留排查痕。
+                    print("[delivery-ack] 未确认（%s）：本机水位未推进，下次交付将退化为全量包" % str(ack_obj)[:200], flush=True)
+            except Exception as ack_exc:  # noqa: BLE001 —— ACK 失败不回滚已落库数据
+                # 异常同「未确认」分支：安全侧退化（水位不推进→下次全量包），非交付失败，不写 delivery_error
+                print("[delivery-ack] 回调失败（%s: %s）：本机水位未推进，下次交付将退化为全量包"
+                      % (ack_exc.__class__.__name__, ack_exc), flush=True)
         except Exception as exc:  # noqa: BLE001 —— 契约闭合：落表异常回可读原因，不掀翻 ok
             db.rollback()
             delivery_error = "交付数据落表失败：%s: %s" % (exc.__class__.__name__, exc)
@@ -357,6 +381,18 @@ def _store_delivery(db: Session, batch_id: str, payload: dict, source_fingerprin
     _ensure_fp_column(db)
     for model in (DeliveryProjectTimeline, DeliveryProject, DeliveryTopicTimeline, DeliveryTopic, DeliveryBatch):
         db.query(model).filter(model.batch_id == batch_id).delete()
+    # removed 落账（批 #72 §5.2 / 协议档 §十）：退出事实进 delivery_removals（append-only）——
+    # 同批同项不重复入账（幂等）；历史批次行零删除（批次账本语义保留），视图排除在合并层做
+    for rm in payload.get("removed") or []:
+        code = str(rm.get("code") or "")
+        if not code:
+            continue
+        entity = str(rm.get("entity") or "project")
+        exists = db.scalar(select(DeliveryRemoval).where(
+            DeliveryRemoval.entity == entity, DeliveryRemoval.code == code))
+        if exists is None:
+            db.add(DeliveryRemoval(batch_id=batch_id, entity=entity, code=code,
+                                   removed_at=str(rm.get("removed_at") or "")))
     db.add(DeliveryBatch(batch_id=batch_id, delivered_at=str(payload.get("delivered_at") or ""),
                          source_fingerprint=str(payload.get("source_fingerprint") or source_fingerprint or "")))
     n_p = n_t = n_pt = n_tt = 0
@@ -407,7 +443,9 @@ def _store_delivery(db: Session, batch_id: str, payload: dict, source_fingerprin
             ))
             n_tt += 1
     db.flush()
-    _backfill_decisions(db, batch_id)  # 跨批合并规则：新批按账本回填决策态（设计 §2.3）
+    # 决策态不回填（批 #72 E5：_backfill_decisions 批内回填退役）——timeline decision 三列
+    # 保留列位不写入；权威源 = aggregation_decisions 账本，读数由合并层覆盖
+    # （app.services.delivery_current，§5.2）。
     db.commit()
     return {"projects": n_p, "project_timelines": n_pt, "topics": n_t, "topic_timelines": n_tt}
 
@@ -434,36 +472,6 @@ def _decisions_csv_text(db: Session):
             w.writerow([mid, item_type, d.target_code, verdict, decided_at, d.decided_by or "", note])
             n += 1
     return buf.getvalue(), n, [d.id for d in rows]
-
-
-def _backfill_decisions(db: Session, batch_id: str) -> None:
-    """新批落表后按账本回填（设计 §2.3 跨批合并规则）。
-
-    已确认日 → 直接带决策态落表（不回汇聚页待审，进决策库）；
-    已否决日：project 侧本地生效（清除展示）；topic 侧若同日出现全新 message_ids → 视作新待审日（不回填否决）。
-    """
-    decs = {(d.target_type, d.target_code, d.timeline_day): d
-            for d in db.scalars(select(AggregationDecision))}
-    if not decs:
-        return
-    for t in db.scalars(select(DeliveryProjectTimeline).where(DeliveryProjectTimeline.batch_id == batch_id)):
-        d = decs.get(("project", t.project_no, t.timeline_day))
-        if d is not None:
-            t.decision = d.decision
-            t.decided_at = d.decided_at
-            t.decided_by = d.decided_by
-    for t in db.scalars(select(DeliveryTopicTimeline).where(DeliveryTopicTimeline.batch_id == batch_id)):
-        d = decs.get(("topic", t.topic_code, t.timeline_day))
-        if d is None:
-            continue
-        if d.decision == "reject":
-            old = set(_msg_ids(d.message_ids))
-            new = set(_msg_ids(t.message_ids))
-            if new - old:  # 同日出现全新邮件 → 新待审日，不回填否决
-                continue
-        t.decision = d.decision
-        t.decided_at = d.decided_at
-        t.decided_by = d.decided_by
 
 
 def _latest_delivery_batch(db: Session):
@@ -517,27 +525,15 @@ def _clean_reject_display(rows: list, latest_dynamic: str, has_reject: bool = Fa
     return out, (newest.get("timeline_summary") if newest else "")
 
 
-def _project_timeline_out(t: DeliveryProjectTimeline) -> dict:
-    return {
-        "timeline_day": t.timeline_day, "timeline_summary": t.timeline_summary,
-        "key_owner": t.key_owner, "mail_subject": t.mail_subject,
-        "message_ids": _msg_ids(t.message_ids),
-        "decision": t.decision,
-        "decided_at": t.decided_at.isoformat() if t.decided_at else None,
-        "decided_by": t.decided_by,
-    }
-
-
-def _topic_timeline_out(t: DeliveryTopicTimeline) -> dict:
-    return {
-        "timeline_day": t.timeline_day, "timeline_summary": t.timeline_summary,
-        "mail_subject": t.mail_subject, "key_owner": t.key_owner,
-        "confirm_status": t.confirm_status,
-        "message_ids": _msg_ids(t.message_ids),
-        "decision": t.decision,
-        "decided_at": t.decided_at.isoformat() if t.decided_at else None,
-        "decided_by": t.decided_by,
-    }
+def _merged_day_out(t: dict) -> dict:
+    """合并行 → 端点响应行（批 #72 E4：形状 = 现行端点响应，合并层内部批号键不透出）。
+    专题行带 confirm_status（同旧 _topic_timeline_out 形），项目行不带（同旧 _project_timeline_out 形）。"""
+    out = {k: t.get(k) for k in ("timeline_day", "timeline_summary", "key_owner",
+                                 "mail_subject", "message_ids", "decision",
+                                 "decided_at", "decided_by")}
+    if "confirm_status" in t:
+        out["confirm_status"] = t.get("confirm_status")
+    return out
 
 
 @router.get("/projects")
@@ -545,24 +541,21 @@ def list_project_cards(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """待审项目卡数据（P4 点亮）：最新交付批次的 delivery_projects + timelines。"""
-    batch = _latest_delivery_batch(db)
-    if batch is None:
-        return {"batch_id": "", "delivered_at": "", "projects": []}
-    rows = list(db.scalars(select(DeliveryProject).where(DeliveryProject.batch_id == batch.batch_id)
-                           .order_by(DeliveryProject.id)))
-    tls = list(db.scalars(select(DeliveryProjectTimeline)
-                          .where(DeliveryProjectTimeline.batch_id == batch.batch_id)
-                          .order_by(DeliveryProjectTimeline.id)))
-    by_no: dict = {}
-    for t in tls:
-        by_no.setdefault(t.project_no, []).append(_project_timeline_out(t))
+    """待审项目卡数据（P4 点亮）：跨批合并层（批 #72 §4.2/§5.2）——页面不再只读最新批，
+    历史数据持续可见（上一批项目随下一批消失的机制落点已退役）。
+
+    batch_id/delivered_at 仍回显最新批（响应形状前端零改动）；卡行集来自合并层：
+    每项目取最新出现批次卡级字段 + 每（项目, 日）最新批日行 + 账本决策覆盖 + 退出排除。
+    """
+    latest_batch = _latest_delivery_batch(db)
+    merged = delivery_current.merged_projects(db)
     rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）
-    codes = [r.project_no for r in rows]
+    codes = [c["project"].project_no for c in merged]
     pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
     out = []
-    for r in rows:
-        tls_out = by_no.get(r.project_no, [])
+    for card in merged:
+        r = card["project"]
+        tls_out = [_merged_day_out(t) for t in card["timelines"]]
         # 全部可审日决策完 → 卡整体从汇聚页消失（设计 §2.2 交互；项目行可审日=全部日）。
         # 零时间线卡保留展示（按 P4 形态显示「暂无时间线」）——消失条件只覆盖「有可审日且全已决策」。
         if tls_out and not any(t["decision"] is None for t in tls_out):
@@ -578,7 +571,8 @@ def list_project_cards(
             "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
             "timelines": tls_out,
         })
-    return {"batch_id": batch.batch_id, "delivered_at": batch.delivered_at, "projects": out}
+    return {"batch_id": latest_batch.batch_id if latest_batch else "",
+            "delivered_at": latest_batch.delivered_at if latest_batch else "", "projects": out}
 
 
 @router.get("/topics")
@@ -586,22 +580,14 @@ def list_topic_cards(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """待审专题卡数据（P4 点亮）：最新交付批次的 delivery_topics + timelines。"""
-    batch = _latest_delivery_batch(db)
-    if batch is None:
-        return {"batch_id": "", "delivered_at": "", "topics": []}
-    rows = list(db.scalars(select(DeliveryTopic).where(DeliveryTopic.batch_id == batch.batch_id)
-                           .order_by(DeliveryTopic.id)))
-    tls = list(db.scalars(select(DeliveryTopicTimeline)
-                          .where(DeliveryTopicTimeline.batch_id == batch.batch_id)
-                          .order_by(DeliveryTopicTimeline.id)))
-    by_code: dict = {}
-    for t in tls:
-        by_code.setdefault(t.topic_code, []).append(_topic_timeline_out(t))
+    """待审专题卡数据（P4 点亮）：跨批合并层（批 #72 §4.2/§5.2）——同构（专题码 /（码, 日）），
+    页面不再只读最新批。"""
+    latest_batch = _latest_delivery_batch(db)
     rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）
     out = []
-    for r in rows:
-        tls_out = by_code.get(r.topic_code, [])
+    for card in delivery_current.merged_topics(db):
+        r = card["topic"]
+        tls_out = [_merged_day_out(t) for t in card["timelines"]]
         # 可审日 = confirm_status=auto 的日（交付面 confirm_status 为专题级——协议 §十 timelines[] 无日级字段）；
         # 无待审日即退场（用户 2026-12-16 ③裁定「审核中内容是我已经确认过的，按规则不应该显示在这」）：
         # 零可审日的终态卡与「全部可审日已决策」同口径消失（设计 §2.2 交互）——确认日已在决策库展示。
@@ -616,7 +602,8 @@ def list_topic_cards(
             "confirm_status": r.confirm_status,
             "timelines": tls_out,
         })
-    return {"batch_id": batch.batch_id, "delivered_at": batch.delivered_at, "topics": out}
+    return {"batch_id": latest_batch.batch_id if latest_batch else "",
+            "delivered_at": latest_batch.delivered_at if latest_batch else "", "topics": out}
 
 
 @router.post("/decisions")
@@ -625,32 +612,28 @@ def create_decision(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """日级确认/否决（设计 §2.3 · P5）：写 aggregation_decisions 账本 + 回填 delivery timeline 三列。
+    """日级确认/否决（设计 §2.3 · P5；批 #72 E4 合并层改造）：写 aggregation_decisions 账本；
+    定位按合并行集（增量包下目标日行驻留早批即 404 的旧形态已废）；409 门改读账本现行决策
+    （timeline decision 三列保留列位不写入——列位恒空，门若仍读列位则幂等失效）。
 
     专题行限 confirm_status=auto 的日（终态不可再裁）；项目行全部日可裁。
     已决策日再裁 → 409（决策库本期只读，无编辑/撤销）。
     """
-    batch = _latest_delivery_batch(db)
-    if batch is None:
+    latest_batch = _latest_delivery_batch(db)
+    if latest_batch is None:
         raise HTTPException(status_code=400, detail="暂无交付数据——先做一次「数据同步」")
+    if payload.target_type == "project" and payload.target_code in delivery_current.removed_codes(db):
+        raise HTTPException(status_code=404, detail=f"该项目已退出交付：{payload.target_code}（退出事实持久，不可裁）")
     if payload.target_type == "project":
-        tl = db.scalar(select(DeliveryProjectTimeline).where(
-            DeliveryProjectTimeline.batch_id == batch.batch_id,
-            DeliveryProjectTimeline.project_no == payload.target_code,
-            DeliveryProjectTimeline.timeline_day == payload.timeline_day))
+        day = delivery_current.find_merged_project_day(db, payload.target_code, payload.timeline_day)
     else:
-        tl = db.scalar(select(DeliveryTopicTimeline).where(
-            DeliveryTopicTimeline.batch_id == batch.batch_id,
-            DeliveryTopicTimeline.topic_code == payload.target_code,
-            DeliveryTopicTimeline.timeline_day == payload.timeline_day))
-    if tl is None:
+        day = delivery_current.find_merged_topic_day(db, payload.target_code, payload.timeline_day)
+    if day is None:
         raise HTTPException(status_code=404, detail=f"该日数据不存在：{payload.target_code} {payload.timeline_day}")
-    if payload.target_type == "topic" and (tl.confirm_status or "") != "auto":
+    if payload.target_type == "topic" and (day.get("confirm_status") or "") != "auto":
         raise HTTPException(status_code=400,
-                            detail=f"该日不可裁（confirm_status={tl.confirm_status or '空'}）——专题行仅 auto 日可裁")
-    if tl.decision is not None:
-        raise HTTPException(status_code=409, detail=f"该日已决策（{tl.decision}）——决策库只读，不可改判")
-    if not _msg_ids(tl.message_ids):
+                            detail=f"该日不可裁（confirm_status={day.get('confirm_status') or '空'}）——专题行仅 auto 日可裁")
+    if not (day.get("message_ids") or []):
         raise HTTPException(status_code=400, detail="该日无 message_id 可回推——不可裁（回推须有邮件 message_id）")
     who = user.name or user.username
     now = datetime.now()
@@ -662,16 +645,22 @@ def create_decision(
         row = AggregationDecision(target_type=payload.target_type, target_code=payload.target_code,
                                   timeline_day=payload.timeline_day)
         db.add(row)
+    elif row.decision is not None and row.decision != payload.decision:
+        # 重裁例外（现行账本语义平移）：topic reject 行同日出现全新 message_ids = 新待审日，
+        # 允许重裁（upsert 重置 pending）；其余改判 → 409（决策库只读）
+        _rejudge = (payload.target_type == "topic" and row.decision == "reject"
+                    and (set(day.get("message_ids") or []) - set(_msg_ids(row.message_ids))))
+        if not _rejudge:
+            raise HTTPException(status_code=409,
+                                detail=f"该日已决策（{row.decision}）——决策库只读，不可改判")
     # upsert（同日全新邮件的 topic 再审场景）：账本重置 pending，回推新 message_ids
     row.decision = payload.decision
-    row.message_ids = tl.message_ids or "[]"
+    row.message_ids = json.dumps(day.get("message_ids") or [], ensure_ascii=False)
     row.push_status = "pending"
     row.pushed_batch_id = None
     row.decided_by = who
     row.decided_at = now
-    tl.decision = payload.decision
-    tl.decided_at = now
-    tl.decided_by = who
+    # timeline 行 decision 三列不写入（§5.2）：权威源在账本，列位保留但不维护
     try:
         db.commit()
     except IntegrityError as exc:
@@ -687,25 +676,18 @@ def list_archive(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """决策库数据（设计 §四 · P5）：只含已确认日的项目卡与专题卡（只读）。"""
-    batch = _latest_delivery_batch(db)
-    if batch is None:
-        return {"batch_id": "", "projects": [], "topics": []}
-    proj_rows = list(db.scalars(select(DeliveryProject).where(DeliveryProject.batch_id == batch.batch_id)
-                                .order_by(DeliveryProject.id)))
-    proj_tls = list(db.scalars(select(DeliveryProjectTimeline)
-                               .where(DeliveryProjectTimeline.batch_id == batch.batch_id,
-                                      DeliveryProjectTimeline.decision == "confirm")
-                               .order_by(DeliveryProjectTimeline.id)))
-    by_no: dict = {}
-    for t in proj_tls:
-        by_no.setdefault(t.project_no, []).append(_project_timeline_out(t))
+    """决策库数据（设计 §四 · P5；批 #72 E4 合并层改造）：账本 confirm 全量跨批展示 +
+    本机确认卡（local_confirmed）语义保留——不再只读最新批，历史数据持续可见（§4.2 平台零窗）。"""
+    latest_batch = _latest_delivery_batch(db)
+    merged = delivery_current.merged_projects(db)
     rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）：决策库卡最新动态同口径重建
-    codes = [r.project_no for r in proj_rows if r.project_no in by_no]
+    codes = [c["project"].project_no for c in merged
+             if any(t["decision"] == "confirm" for t in c["timelines"])]
     pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
     projects = []
-    for r in proj_rows:
-        days = by_no.get(r.project_no)
+    for card in merged:
+        r = card["project"]
+        days = [_merged_day_out(t) for t in card["timelines"] if t["decision"] == "confirm"]
         if not days:
             continue
         p = pmap.get(r.project_no)
@@ -721,24 +703,10 @@ def list_archive(
             "confirmed_by": latest.get("decided_by"), "confirmed_at": latest.get("decided_at"),
             "timelines": _rows,
         })
-    topic_rows = list(db.scalars(select(DeliveryTopic).where(DeliveryTopic.batch_id == batch.batch_id)
-                                 .order_by(DeliveryTopic.id)))
-    topic_tls = list(db.scalars(select(DeliveryTopicTimeline)
-                                .where(DeliveryTopicTimeline.batch_id == batch.batch_id,
-                                       DeliveryTopicTimeline.decision == "confirm")
-                                .order_by(DeliveryTopicTimeline.id)))
-    # 全行索引（批 #71，用户两问②）：local_confirmed 卡无 confirm 日，时间线从这里取
-    topic_tls_all: dict = {}
-    for t in db.scalars(select(DeliveryTopicTimeline)
-                        .where(DeliveryTopicTimeline.batch_id == batch.batch_id)
-                        .order_by(DeliveryTopicTimeline.id)):
-        topic_tls_all.setdefault(t.topic_code, []).append(t)
-    by_code: dict = {}
-    for t in topic_tls:
-        by_code.setdefault(t.topic_code, []).append(_topic_timeline_out(t))
     topics = []
-    for r in topic_rows:
-        days = by_code.get(r.topic_code)
+    for card in delivery_current.merged_topics(db):
+        r = card["topic"]
+        days = [_merged_day_out(t) for t in card["timelines"] if t["decision"] == "confirm"]
         # 本机确认卡（批 #71，用户两问②）：local_confirmed 终态不经平台决策、无 confirm 日，
         # 但属「已确认数据」（设计 §四决策库定位）——入决策库展示（角标「系统端已人工审核通过」）；
         # 此前 #69 口径界定为两侧均不显示，专题信息在平台无任何可见面。
@@ -746,7 +714,7 @@ def list_archive(
         if not days and not local_card:
             continue
         if local_card:
-            days = [_topic_timeline_out(t) for t in topic_tls_all.get(r.topic_code, [])]
+            days = [_merged_day_out(t) for t in card["timelines"]]
             confirmed_by = confirmed_at = None
         else:
             latest = max(days, key=lambda x: x.get("decided_at") or "")
@@ -760,7 +728,8 @@ def list_archive(
             "confirmed_by": confirmed_by, "confirmed_at": confirmed_at,
             "timelines": _rows,
         })
-    return {"batch_id": batch.batch_id, "projects": projects, "topics": topics}
+    return {"batch_id": latest_batch.batch_id if latest_batch else "",
+            "projects": projects, "topics": topics}
 
 
 @router.get("/export/decisions")

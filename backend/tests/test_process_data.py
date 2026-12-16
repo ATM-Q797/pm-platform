@@ -177,7 +177,7 @@ def test_sync_send_stores_delivery_and_lights_cards(client, monkeypatch):
         def json(self):
             return _delivery_payload()
 
-    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Post())
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
     monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _Get())
     body = client.post("/api/process-data/sync-send", json={}).json()
     assert body["ok"] is True
@@ -211,7 +211,7 @@ def test_delivery_fetch_failure_keeps_ok_with_delivery_error(client, monkeypatch
     def _boom(url, params=None, timeout=None):
         raise httpx.ConnectError("refused")
 
-    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Post())
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
     monkeypatch.setattr(pd.httpx, "get", _boom)
     body = client.post("/api/process-data/sync-send", json={}).json()
     assert body["ok"] is True          # 一段回执已 accepted，不因交付拉取失败翻车
@@ -243,8 +243,13 @@ def _seed_delivery(client, monkeypatch, payload=None):
 
     captured = {}
 
-    def _post(url, content=None, headers=None, timeout=None):
-        captured["body"] = content or b""
+    def _post(url, content=None, headers=None, timeout=None, **_kw):
+        # 批 #72 起 sync-send 在落表成功后会回调本机 delivery-ack（同走 httpx.post，JSON 体）——
+        # 捕获按 URL 分流：只捕获同步发包体；ack 请求体另列，不覆盖既有断言面
+        if str(url).endswith("/api/platform/sync"):
+            captured["body"] = content or b""
+        else:
+            captured.setdefault("ack_bodies", []).append(content)
         return _Post()
 
     monkeypatch.setattr(pd.httpx, "post", _post)
@@ -438,7 +443,7 @@ def test_sync_send_incremental_gate_skips_when_no_new_source(client, monkeypatch
                 return _delivery_payload()
         return _G()
 
-    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None: _Post())
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
     monkeypatch.setattr(pd.httpx, "get", _get)
     body1 = client.post("/api/process-data/sync-send", json={}).json()
     assert body1["ok"] is True and body1["delivery"]["projects"] == 1
