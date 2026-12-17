@@ -673,6 +673,158 @@ def test_project_card_name_status_prefer_platform_master(client, monkeypatch, db
     assert ap["project_name"] == "平台主数据名"      # 决策库同口径
 
 
+# ── 批 #74：平台数据回填下发（backfill-send）──
+
+def test_backfill_send_empty_ledger_refuses(client, monkeypatch):
+    """#74 业务门：平台账本无交付数据 → 拒发（不下发空包防空覆盖本机暂存），原因可读。"""
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-b74e", "system_host": "127.0.0.1", "system_port": 8765})
+    called = []
+    monkeypatch.setattr("app.routers.process_data.httpx.post",
+                        lambda *a, **k: called.append(1))
+    body = client.post("/api/process-data/backfill-send", json={}).json()
+    assert body["ok"] is False
+    assert "先做一次" in body["error"] or "暂无交付数据" in body["error"]
+    assert called == []                             # 未向本机发任何请求
+
+
+def test_backfill_send_builds_current_truth_pack(client, monkeypatch):
+    """#74：回填包 = 平台当前真值（跨批合并层）——含名称（#73 T6 口径）与日行 message_ids；
+    下发体为 JSON（非 multipart，区别于同步包）；回执 ok 携包计数。"""
+    import json as _json
+    import app.routers.process_data as pd
+    _seed_delivery(client, monkeypatch)               # 先造一批交付账本（mock 同步链）
+    captured = {}
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"accepted": True, "staged": True, "projects": 1, "topics": 1,
+                    "source_batch": "b", "path": "data/backfill/pack.json"}
+
+    def _post(url, json=None, timeout=None, **_kw):
+        captured["url"] = url
+        captured["body"] = json
+        captured["timeout"] = timeout
+        return _Post()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    body = client.post("/api/process-data/backfill-send", json={
+        "endpoint_id": client.get("/api/sync-endpoints").json()[0]["id"]}).json()
+    assert body["ok"] is True
+    # #74 评审 round-1 #7：pack 增携 batch_count / skipped_rejected → 逐字段断言不锁整 dict
+    pk = body["pack"]
+    assert pk["projects"] == 1 and pk["topics"] == 1 and pk["skipped_rejected"] == 0
+    assert pk["batch_count"] >= 1 and pk["source_batch"]
+    assert captured["url"].endswith("/api/platform/backfill")
+    sent = captured["body"]
+    assert sent["platform_id"] and "system_key" in sent   # 身份字段随体（本机 E1001 闸消费）
+    pj = sent["projects"][0]
+    assert pj["project_no"] == "P-D1" and pj["project_name"] == "交付项目一"
+    assert pj["timelines"][0]["message_ids"] == ["m1", "m2"]
+    assert pj["timelines"][0]["timeline_summary"] == "日摘要"
+    tp = sent["topics"][0]
+    assert tp["topic_code"] == "cert" and tp["timelines"][0]["message_ids"] == ["m1"]
+    assert captured["timeout"] == 60.0                   # 不触发本机运算，短超时
+
+
+def test_backfill_pack_excludes_rejected_days(client, monkeypatch):
+    """#74 评审 round-1 #1（🔴）：账本 reject 的日行整行剔出回填包（含 message_ids，否则
+    物化把被否决挂接重新插成 platform_confirmed，重置后本机再无归因面可撤）；
+    skipped_rejected 计数上浮不静默；batch_count 携账本批数（评审 #7）。"""
+    import app.routers.process_data as pd
+    _seed_delivery(client, monkeypatch)
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "reject"})
+    assert r.status_code == 200
+    sent = {}
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"accepted": True, "staged": True}
+
+    def _post(url, json=None, timeout=None, **_kw):
+        sent["body"] = json
+        return _Post()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    body = client.post("/api/process-data/backfill-send", json={}).json()
+    assert body["ok"] is True
+    pj = sent["body"]["projects"][0]
+    assert pj["project_no"] == "P-D1"
+    assert pj["timelines"] == []                    # 否决日整行剔除（摘要+挂接同灭）
+    assert body["pack"]["skipped_rejected"] == 1
+    assert sent["body"]["batch_count"] >= 1 and body["pack"]["batch_count"] == sent["body"]["batch_count"]
+
+
+def test_backfill_send_all_days_rejected_refuses(client, monkeypatch):
+    """#74 评审 round-2 #3（🔴）：账本日行**全部**被否决 → 卡数非空而可回填日行为零的
+    空壳包拒发（旧「卡皆空」门拦不住此形，照发会清掉本机有效暂存——恰是本批要防的场景）。"""
+    import app.routers.process_data as pd
+    _seed_delivery(client, monkeypatch)
+    for tgt, code in (("project", "P-D1"), ("topic", "cert")):
+        assert client.post("/api/process-data/decisions", json={
+            "target_type": tgt, "target_code": code,
+            "timeline_day": "2026-12-14", "decision": "reject"}).status_code == 200
+    called = []
+    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
+    body = client.post("/api/process-data/backfill-send", json={}).json()
+    assert body["ok"] is False
+    assert "被否决" in body["error"]            # 否决数入句（round-4 #9 改「N 日被否决、剔除后无有内容…」）
+    assert called == []                            # 未向本机发任何请求（暂存不被覆盖）
+
+
+def test_backfill_send_zero_veto_no_days_refuses(client, monkeypatch):
+    """#74 评审 round-3 #1（🟡）：卡存在但零日行、且**零否决** → 空壳门必须说
+    「账本无可回填日行/先做一次数据同步」，不得写「全部已被否决」——误导操作员
+    去撤销一个从未存在的否决（R8：门理由点名被冒犯的输入，AC15 原因可读）。"""
+    import app.routers.process_data as pd
+    payload = _delivery_payload()
+    for grp in ("projects", "topics"):
+        for card in payload.get(grp) or []:
+            card["timelines"] = []
+    _seed_delivery(client, monkeypatch, payload)
+    called = []
+    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
+    body = client.post("/api/process-data/backfill-send", json={}).json()
+    assert body["ok"] is False
+    assert "无可回填日行" in body["error"] and "被否决" not in body["error"]
+    assert called == []                            # 未向本机发任何请求
+
+
+def test_backfill_send_rejected_pack_shows_failure(client, monkeypatch):
+    """#74 业务门 R8（同 sync_send 口径）：本机拒收（200+accepted=False，如空包/身份不符）
+    → 对外呈失败带可读原因，不绿灯。"""
+    import app.routers.process_data as pd
+    _seed_delivery(client, monkeypatch)
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"accepted": False, "code": "E2003", "reason": "回填包 projects 与 topics 皆空"}
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, json=None, timeout=None, **_kw: _Post())
+    body = client.post("/api/process-data/backfill-send", json={}).json()
+    assert body["ok"] is False
+    assert "E2003" in body["error"] or "皆空" in body["error"]
+    assert body["receipt"]["accepted"] is False
+
+
+def test_backfill_send_non_admin_403(client, db_session):
+    """#74 权限门：回填下发同汇聚面仅 admin（用户 2026-12-11「相关功能权限仅admin」）——
+    非 admin 在取数前即 403（不会向本机发出任何下发）。与 test_process_data_admin_only 同形态。"""
+    from app.core.security import hash_password
+    from app.models import User
+    db_session.add(User(username="tviewer74", name="观察者74", role="viewer",
+                        password_hash=hash_password("testpass"), must_change_password=False))
+    db_session.commit()
+    client.post("/api/auth/logout")
+    client.post("/api/auth/login", json={"username": "tviewer74", "password": "testpass"})
+    assert client.post("/api/process-data/backfill-send", json={}).status_code == 403
+
+
 def test_merged_snapshot_empty_name_keeps_earlier_batch_name(client, monkeypatch):
     """T6：跨批合并空值不覆盖非空值——批 2 的空名快照不得盖掉批 1 的有效名称
     （#73 诊断的「101/104 白天批有名字、23:16 空名批盖掉」路径封堵）。

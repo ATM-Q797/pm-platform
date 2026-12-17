@@ -120,3 +120,20 @@ export async function syncSend(payload: { endpoint_id?: number; dry_run?: boolea
   const { data } = await client.post<SyncSendResult>('/process-data/sync-send', payload, { timeout: 720000 })
   return data
 }
+
+/** 数据回填下发结果（#74 B1/B4）：本机 handle_backfill 一段回执透传。
+ *  ok=false 时 error 为可读原因（无交付数据/拒收/超时）；pack = 本次下发的真值包计数。 */
+export interface BackfillSendResult {
+  ok: boolean
+  endpoint: string
+  pack?: { projects: number; topics: number; source_batch: string; batch_count?: number; skipped_rejected?: number }
+  receipt?: { accepted?: boolean; code?: string; reason?: string; staged?: boolean; path?: string; [k: string]: unknown }
+  error?: string | null
+}
+
+/** 数据回填（#74，用户 2026-12-17 指令）：取平台当前真值 → POST 本机落暂存（不触发本机运算，
+ *  物化由本机操作台「数据回填」按钮完成），60s 后端超时 + 30s 余量。 */
+export async function backfillSend(payload: { endpoint_id?: number } = {}): Promise<BackfillSendResult> {
+  const { data } = await client.post<BackfillSendResult>('/process-data/backfill-send', payload, { timeout: 90000 })
+  return data
+}

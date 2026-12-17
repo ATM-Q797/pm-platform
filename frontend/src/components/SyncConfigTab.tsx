@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Alert, Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Space, Switch, Table, Tag, Typography, message,
+  Alert, Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Space, Switch, Table, Tag, Tooltip, Typography, message,
 } from 'antd'
-import { ApiOutlined, KeyOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
+import { ApiOutlined, CloudDownloadOutlined, KeyOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import {
-  createEndpoint, deleteEndpoint, listEndpoints, rotateKey, testHandshake, updateEndpoint,
-  type HandshakeResult, type SyncEndpoint, type SyncEndpointKey,
+  backfillSend, createEndpoint, deleteEndpoint, listEndpoints, rotateKey, testHandshake, updateEndpoint,
+  type BackfillSendResult, type HandshakeResult, type SyncEndpoint, type SyncEndpointKey,
 } from '../api/syncEndpoints'
 
 /**
@@ -23,6 +23,9 @@ export default function SyncConfigTab() {
   const [testingId, setTestingId] = useState<number | null>(null)
   const [keyOnce, setKeyOnce] = useState<SyncEndpointKey | null>(null)
   const [testResult, setTestResult] = useState<{ id: number; r: HandshakeResult } | null>(null)
+  // 批 #74 B4（评审 round-2 #1：单值态会互踩 loading/结果）：按行在途集合 + 按行结果回显
+  const [backfilling, setBackfilling] = useState<Record<number, boolean>>({})
+  const [backfillResults, setBackfillResults] = useState<Record<number, BackfillSendResult>>({})
   const [form] = Form.useForm()
 
   const load = useCallback(async () => {
@@ -118,6 +121,21 @@ export default function SyncConfigTab() {
     }
   }
 
+  const handleBackfill = async (row: SyncEndpoint) => {
+    setBackfilling((m) => ({ ...m, [row.id]: true }))
+    setBackfillResults((m) => { const n = { ...m }; delete n[row.id]; return n })
+    try {
+      const r = await backfillSend({ endpoint_id: row.id })
+      setBackfillResults((m) => ({ ...m, [row.id]: r }))
+      if (r.ok) message.success(`已下发回填数据到 ${r.endpoint}——到本机操作台点「数据回填」物化生效`)
+      else message.error(r.error || '回填下发失败')
+    } catch (e) {
+      setBackfillResults((m) => ({ ...m, [row.id]: { ok: false, endpoint: row.platform_id, error: (e as Error).message } }))
+    } finally {
+      setBackfilling((m) => { const n = { ...m }; delete n[row.id]; return n })
+    }
+  }
+
   const toggleEnabled = async (row: SyncEndpoint, enabled: boolean) => {
     try {
       await updateEndpoint(row.id, {
@@ -133,7 +151,7 @@ export default function SyncConfigTab() {
   }
 
   return (
-    <Card title="对接配置 · 标识与密钥管理" loading={loading} style={{ maxWidth: 960 }}>
+    <Card title="对接配置 · 标识与密钥管理" loading={loading} style={{ width: '100%' }}>
       <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
         每个对接实例（一位管理员的本机邮件提取系统）一个标识：platform_id 自定义，密钥由平台生成，
         一标识一密钥。密钥明文仅生成/轮换时显示一次，请立即复制到本机登记；列表只显示尾 4 位。
@@ -179,6 +197,15 @@ export default function SyncConfigTab() {
             render: (_, r) => (
               <Space wrap>
                 <Button size="small" icon={<ApiOutlined />} loading={testingId === r.id} onClick={() => handleTest(r)}>测试</Button>
+                {/* 评审 round-1 #8：disabled 按钮不触发原生 title——Tooltip 包 span 让停用原因可见 */}
+                <Tooltip title={r.enabled
+                  ? '把平台当前真值（项目/专题卡 + 逐日摘要，被否决日已剔除）下发到本机暂存，供本机误重置后恢复'
+                  : '端点已停用——启用该实例后方可回填'}>
+                  <span style={{ display: 'inline-block' }}>
+                    <Button size="small" icon={<CloudDownloadOutlined />} loading={!!backfilling[r.id]}
+                      disabled={!r.enabled} onClick={() => handleBackfill(r)}>数据回填</Button>
+                  </span>
+                </Tooltip>
                 <Button size="small" onClick={() => openEdit(r)}>编辑</Button>
                 <Button size="small" icon={<KeyOutlined />} onClick={() => handleRotate(r)}>轮换密钥</Button>
                 <Popconfirm
@@ -211,6 +238,29 @@ export default function SyncConfigTab() {
           onClose={() => setTestResult(null)}
         />
       )}
+
+      {/* 评审 round-2 #1：多行并发下发逐行回显结果（不再单槽互踩），行名从 rows 反查 */}
+      {Object.entries(backfillResults).map(([idStr, r]) => {
+        const row = rows.find((x) => x.id === Number(idStr))
+        return (
+          <Alert
+            key={idStr}
+            style={{ marginTop: 12 }}
+            type={r.ok ? 'success' : 'error'}
+            showIcon
+            message={r.ok
+              ? `回填已下发（${r.endpoint}）：项目 ${r.pack?.projects ?? 0} / 专题 ${r.pack?.topics ?? 0}` +
+                `（源批 ${r.pack?.source_batch || '—'}，账本合并 ${r.pack?.batch_count ?? '?'} 批）` +
+                ((r.pack?.skipped_rejected ?? 0) > 0
+                  ? ` · 已剔除被平台否决日 ${r.pack?.skipped_rejected} 天不回灌` : '') +
+                ` ——到本机操作台点「数据回填」物化；重拉邮件后已回填项目的逐日摘要零 LLM 重算`
+              : `回填下发失败${row ? `（${row.platform_id}）` : ''}`}
+            description={r.ok ? undefined : r.error}
+            closable
+            onClose={() => setBackfillResults((m) => { const n = { ...m }; delete n[Number(idStr)]; return n })}
+          />
+        )
+      })}
 
       <Modal
         title={editing ? `编辑端点：${editing.platform_id}` : '新增对接标识'}
