@@ -1,7 +1,8 @@
-"""P2 项目清单/专题清单 CSV 导出 + P3 专题主数据定向测试（握手打通与P2P3 批）。
+"""项目过程数据汇聚面定向回归层（P2/P3 → #68/#71/#73/#74/#75，按批专节追加）。
 
-验收对照（批档 §2）：①9 列列序与协议 §三逐字一致、BOM、阶段行 stage_no=phase_type；
-②7 列专题导出、「｜」分隔原样落列；③topic_code 重复 → 409；④字段校验 422；⑤非 admin 403。
+覆盖层：三份清单 CSV 导出与包契约（协议 §三）、专题主数据 CRUD、决策/否决与出清（#68）、
+跨批合并层与增量门/同步即运算（#72/#73）、数据回填组包与业务门/预检（#74/#75）。
+各节验收判据见对应批档 §2/§5；本档头不钉计数与行号（round-5 #8）。
 """
 from __future__ import annotations
 
@@ -792,6 +793,44 @@ def test_backfill_send_zero_veto_no_days_refuses(client, monkeypatch):
     assert body["ok"] is False
     assert "无可回填日行" in body["error"] and "被否决" not in body["error"]
     assert called == []                            # 未向本机发任何请求
+
+
+def test_backfill_send_dry_run_previews_without_post(client, monkeypatch):
+    """#75 C2（round-5 #2）：dry_run=true → 组包预检回计数、零 POST 不碰本机暂存
+    （旧实现吞该键：预检成实发，覆盖暂存 = 空壳门同损害面的新入口）。"""
+    import app.routers.process_data as pd
+    _seed_delivery(client, monkeypatch)
+    called = []
+    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
+    body = client.post("/api/process-data/backfill-send", json={"dry_run": True}).json()
+    assert body["ok"] is True and body["dry_run"] is True
+    assert body["pack"]["projects"] == 1 and body["pack"]["skipped_rejected"] == 0
+    assert called == []                             # 预览不下发
+
+
+def test_backfill_send_dry_run_all_rejected_still_refuses(client, monkeypatch):
+    """#75 C2：预览=真实判定——全否决账本 dry_run 同样回拒因，不为预览绕门。"""
+    import app.routers.process_data as pd
+    _seed_delivery(client, monkeypatch)
+    for tgt, code in (("project", "P-D1"), ("topic", "cert")):
+        assert client.post("/api/process-data/decisions", json={
+            "target_type": tgt, "target_code": code,
+            "timeline_day": "2026-12-14", "decision": "reject"}).status_code == 200
+    called = []
+    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
+    body = client.post("/api/process-data/backfill-send", json={"dry_run": True}).json()
+    assert body["ok"] is False and "被否决" in body["error"]
+    assert called == []
+
+
+def test_backfill_send_migration_error_surfaces(client, monkeypatch):
+    """#75 C3（round-5 #3）：无端点 + 迁移受阻 → 400 detail = 病根原文（sync_send 同形），
+    不把「迁移受阻」误诊成「没建过标识」。"""
+    import app.routers.process_data as pd
+    monkeypatch.setattr(pd, "ensure_migrated",
+                        lambda db: "旧单行配置迁移受阻：多实例数据待人工拆分（示例病根）")
+    r = client.post("/api/process-data/backfill-send", json={})
+    assert r.status_code == 400 and "迁移受阻" in r.json()["detail"]
 
 
 def test_backfill_send_rejected_pack_shows_failure(client, monkeypatch):

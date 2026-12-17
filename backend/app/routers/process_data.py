@@ -425,7 +425,12 @@ def backfill_send(
     """数据回填下发（批 #74 B1，用户 2026-12-17 指令「在对接配置页对接id所对应的行都增加一个数据回填
     按钮，点击即下发平台端数据到本地端」）：取平台当前真值包 → POST 本机 /api/platform/backfill →
     本机落独立暂存 data/backfill/pack.json（不即时改写判定面）。方向与 S4 交付相反（平台→本机）。
-    不触发本机运算（与 sync-send 的 compute 不同），故 60s 短超时。"""
+    不触发本机运算（与 sync-send 的 compute 不同），故 60s 短超时。
+    dry_run=True 组包 + 同门同尺预检后回计数、零 POST（round-5 #2：兑现 SyncSendRequest.dry_run，
+    不读该键会让「预览」造成真下发覆盖本机暂存——空壳门同损害面的新入口）。
+    response_model 有意不设（round-5 #9，同 #73 sync_endpoint 零扩面裁定）：receipt 透传本机
+    原文，建模反扩契约面；契约前端单源 syncEndpoints.ts BackfillSendResult。"""
+    migrate_err = ensure_migrated(db)  # round-5 #3（同 sync_send round-1 #3 先例）：旧单行配置直连也先迁移
     if payload.endpoint_id is not None:
         row = db.get(SyncEndpoint, payload.endpoint_id)
         if row is None:
@@ -433,7 +438,13 @@ def backfill_send(
     else:
         row = db.scalar(select(SyncEndpoint).where(SyncEndpoint.enabled.is_(True)).order_by(SyncEndpoint.id))
         if row is None:
-            raise HTTPException(status_code=400, detail="无可用对接实例——先到「对接配置」建标识")
+            # round-5 #3（同 sync_send 形）：全停用 ≠ 没建过标识；迁移受阻病根上浮顶替文案
+            any_endpoint = db.scalar(select(SyncEndpoint.id).limit(1))
+            detail = ("全部对接实例已停用——到「对接配置」启用其一" if any_endpoint is not None
+                      else "无可用对接实例——先到「对接配置」建标识（选定实例回填）")
+            if migrate_err:
+                detail = migrate_err  # 病根上浮（round-3 #2 先例）：迁移受阻 ≠ 没建过标识
+            raise HTTPException(status_code=400, detail=detail)
     if not row.enabled:
         raise HTTPException(status_code=400, detail=f"端点已停用：{row.platform_id}")
     pack = _backfill_pack(db)
@@ -459,6 +470,13 @@ def backfill_send(
             _err74 = ("平台账本无可回填日行（卡无日行或日行内容全空）——先做一次「数据同步」"
                       "把本机数据拉进平台账本再回填；拒绝下发防空壳包覆盖本机有效暂存")
         return {"ok": False, "endpoint": row.platform_id, "error": _err74}
+    if payload.dry_run:
+        # round-5 #2：预检 = 真实判定——上面两道拒发支对 dry_run 同样生效；此处已过门 →
+        # 直接回包计数，不 POST、不碰本机暂存
+        return {"ok": True, "endpoint": row.platform_id, "dry_run": True,
+                "pack": {"projects": len(pack["projects"]), "topics": len(pack["topics"]),
+                         "source_batch": pack["source_batch"], "batch_count": pack["batch_count"],
+                         "skipped_rejected": pack["skipped_rejected"]}}
     url = "http://%s:%d/api/platform/backfill" % (row.system_host, row.system_port)
     body = {"platform_id": row.platform_id, "system_key": row.system_key, **pack}
     try:

@@ -122,10 +122,12 @@ export async function syncSend(payload: { endpoint_id?: number; dry_run?: boolea
 }
 
 /** 数据回填下发结果（#74 B1/B4）：本机 handle_backfill 一段回执透传。
- *  ok=false 时 error 为可读原因（无交付数据/拒收/超时）；pack = 本次下发的真值包计数。 */
+ *  ok=false 时 error 为可读原因（无交付数据/拒收/超时）；pack = 本次下发的真值包计数。
+ *  dry_run：#75 round-5 #2 预检位（组包判定零 POST）；UI 不暴露该键，仅 API/脚本面（round-6 #6）。 */
 export interface BackfillSendResult {
   ok: boolean
   endpoint: string
+  dry_run?: boolean
   pack?: { projects: number; topics: number; source_batch: string; batch_count?: number; skipped_rejected?: number }
   receipt?: { accepted?: boolean; code?: string; reason?: string; staged?: boolean; path?: string; [k: string]: unknown }
   error?: string | null
