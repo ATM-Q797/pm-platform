@@ -135,8 +135,9 @@ export interface BackfillSendResult {
 
 /** 数据回填（#74，用户 2026-12-17 指令）：取平台当前真值 → POST 本机落暂存（不触发本机运算，
  *  物化由本机操作台「数据回填」按钮完成），60s 后端超时 + 30s 余量。
- *  dry_run（#75 round-5 #2 兑现、#76 round-8 #8 补类型）：组包预检同门同尺判定、零 POST
- *  不碰本机暂存——后端 SyncSendRequest 已支持，UI 按钮不传，脚本/调试面可用。 */
+ *  dry_run（#75 round-5 #2 兑现、#76 round-8 #8 补类型）：组包预检（平台两道拒发门同判；
+ *  本机接收面终门按可物化尺另判，预检通过不保证放行，#77 R1 #5）、零 POST 不碰本机暂存
+ *  ——后端 SyncSendRequest 已支持，UI 按钮不传，脚本/调试面可用。 */
 export async function backfillSend(payload: { endpoint_id?: number; dry_run?: boolean } = {}): Promise<BackfillSendResult> {
   const { data } = await client.post<BackfillSendResult>('/process-data/backfill-send', payload, { timeout: 90000 })
   return data

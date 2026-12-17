@@ -426,7 +426,8 @@ def backfill_send(
     按钮，点击即下发平台端数据到本地端」）：取平台当前真值包 → POST 本机 /api/platform/backfill →
     本机落独立暂存 data/backfill/pack.json（不即时改写判定面）。方向与 S4 交付相反（平台→本机）。
     不触发本机运算（与 sync-send 的 compute 不同），故 60s 短超时。
-    dry_run=True 组包 + 同门同尺预检后回计数、零 POST（round-5 #2：兑现 SyncSendRequest.dry_run，
+    dry_run=True 组包 + 平台两道拒发门同判预检后回计数（本机接收面终门按 apply-可物化尺另判，
+    预检通过不保证放行，#77 R1 #5）、零 POST（round-5 #2：兑现 SyncSendRequest.dry_run，
     不读该键会让「预览」造成真下发覆盖本机暂存——空壳门同损害面的新入口）。
     response_model 有意不设（round-5 #9，同 #73 sync_endpoint 零扩面裁定）：receipt 透传本机
     原文，建模反扩契约面；契约前端单源 syncEndpoints.ts BackfillSendResult。"""
@@ -453,8 +454,10 @@ def backfill_send(
                 "error": "平台暂无交付数据可回填——先做一次「数据同步」把本机数据拉进平台账本"}
     # 空判内容尺（评审 round-3 #1/#2）：日行须 message_ids 或摘要**有内容**才计数——
     # 行形判定放得过内容空壳（round-2 #3 同一损害面还剩入口：照发会覆盖本机有效暂存）；
-    # 归因两形分开（#1）：skipped>0 = 全部被否决；skipped==0 = 账本无可回填日行——不把
-    # 操作员推向「撤销一个从未存在的否决」（R8 门理由点名被冒犯的输入）。
+    # 归因两形分开（#1 + round-4 #9 校准）：skipped>0 = 点名否决数（N 个日行被否决、剔除后
+    # 无有内容可回填日行，混合形不虚报「全部」）；skipped==0 = 账本无可回填日行——不把
+    # 操作员推向「撤销一个从未存在的否决」（R8 门理由点名被冒犯的输入）。本机接收面终门按
+    # apply 可物化尺把关（#77 E2，round-12 #2），此侧内容尺是较宽的先门。
     def _bf_day_ok(t):
         return any(str(m).strip() for m in (t.get("message_ids") or [])) \
             or bool((t.get("timeline_summary") or "").strip())
