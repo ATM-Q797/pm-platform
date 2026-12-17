@@ -93,18 +93,24 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
           />
         )}
         <Typography.Text type="secondary">
-          <CloudUploadOutlined /> 组包下发项目/专题主数据到本机，回执见下方状态条
+          <CloudUploadOutlined /> 组包下发项目/专题主数据到本机，并要求本机用最新清单重算一次后再上传（重算可达分钟级，按钮保持转动）
         </Typography.Text>
       </Space>
 
       {result && (result.ok ? (
         <Alert
-          type="success"
+          type={result.delivery?.skipped?.startsWith('compute_') ? 'warning' : 'success'}
           showIcon
           style={{ marginBottom: 16 }}
           message={
-            `同步完成 · 批次 ${result.batch_id} · 目标 ${result.endpoint} · ` +
+            `${result.delivery?.skipped?.startsWith('compute_') ? '包已入档，本次未刷新（未重算不拉交付）' : '同步完成'} · 批次 ${result.batch_id} · 目标 ${result.endpoint} · ` +
             `新增 ${Number(result.receipt.added ?? 0)} · 变更 ${Number(result.receipt.updated ?? 0)} · 删除 ${Number(result.receipt.deleted ?? 0)}` +
+            // 批 #73 T1（用户裁定②）：同步必须带重算——未重算则本次不拉交付，读数如实上屏
+            (result.receipt.compute?.status === 'done'
+              ? ` · 本机已按最新清单重算（线程 ${Number(result.receipt.compute.reads?.threads ?? 0)}）`
+              : result.receipt.compute
+                ? ` · 本机重算未发生（${result.receipt.compute.status}）`
+                : ' · 本机未回显重算读数（版本过旧）') +
             (result.delivery
               ? (result.delivery.skipped
                   ? ` · ${result.delivery.reason || '本地无新增（增量门跳过拉取）'}` +
@@ -134,6 +140,19 @@ export default function ProjectAggregationTab({ onOpenSyncConfig }: { onOpenSync
           style={{ marginBottom: 16 }}
           message="交付数据拉取失败（卡片未刷新）"
           description={result.delivery_error}
+          closable
+        />
+      )}
+
+      {/* 批 #73 T5：本机主数据缺名项目号——不静默，状态条上指名（名称显示已由平台主数据兜住，
+          但项目清单缺行本身是需处理的数据缺口） */}
+      {result && result.ok && result.delivery?.name_gaps && result.delivery.name_gaps.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={`本机项目清单缺名：${result.delivery.name_gaps.join('、')}`}
+          description="这些项目有挂接有过程日，但本机项目清单查不到名称行（卡片名称已改取平台项目主数据）。请核对平台项目清单是否含该号，同步一次即随包下发。"
           closable
         />
       )}

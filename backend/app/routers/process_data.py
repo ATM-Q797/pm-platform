@@ -49,6 +49,11 @@ router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"]
 
 _FP_READY: set = set()   # source_fingerprint 列已确认的 bind（_ensure_fp_column 幂等记忆）
 
+# 同步触发运算等待窗（批 #73 T1，用户 2026-12-17 裁定②「点击数据同步……要求本地系统执行一次
+# 运算后再上传数据」）：本机收包链现在串联「重建主数据 → 裁定 → 增量重算」，LLM 判定/摘要面
+# 为分钟级——发包 POST 超时由 30s 放宽到本值（前端 sync-send 请求超时再留余量，syncEndpoints.ts）。
+SYNC_COMPUTE_TIMEOUT = 600.0
+
 # 协议 §三 包契约表头（列名与列序逐字一致——inbound.HEAD_CONTRACT 同源）
 HEAD_PROJECTS = ["project_no", "category", "name", "owner", "market",
                  "plan_start", "plan_end", "platform_status", "stage_no"]
@@ -237,7 +242,11 @@ def sync_send(
     dec_text, n_dec, dec_ids = _decisions_csv_text(db)
     batch_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # 微秒段（round-1 #2）：同秒两发不撞收端幂等回放
     now_iso = datetime.now().isoformat(timespec="seconds")
-    params = json.dumps({"mail_window": {"mode": "increment"}, "request_ts": now_iso}, ensure_ascii=False)
+    # compute=increment（批 #73 T1，用户裁定②逐字「下发几个包还有运算要求，用最新的清单来匹配」）：
+    # 本机收包链据此在入档 + 裁定后跑一次增量重算（mvp/platform_api.run_sync_compute），
+    # 交付面 = 本次同步的新清单 + 重算结果，不再出自上一次手工运算。
+    params = json.dumps({"mail_window": {"mode": "increment"}, "request_ts": now_iso,
+                         "compute": "increment"}, ensure_ascii=False)
     meta = json.dumps({"batch_id": batch_id,
                        "row_counts": {"project": n_proj, "topic": n_top, "decision": n_dec},
                        "generated_at": now_iso}, ensure_ascii=False)
@@ -258,10 +267,11 @@ def sync_send(
     try:
         resp = httpx.post(url, content=body,
                           headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary},
-                          timeout=30.0)
+                          timeout=SYNC_COMPUTE_TIMEOUT)
     except httpx.TimeoutException:
         return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
-                              error="发包超时（%s，30s 无响应）" % url)
+                              error="发包超时（%s，%ds 无响应——本机重算未在最后回执，稍后可再点一次）"
+                                    % (url, int(SYNC_COMPUTE_TIMEOUT)))
     except httpx.HTTPError as exc:
         return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
                               error="无法连接 %s：%s" % (url, exc.__class__.__name__))
@@ -289,6 +299,20 @@ def sync_send(
             d.push_status = "pushed"
             d.pushed_batch_id = batch_id
         db.commit()
+    # 同步触发运算闸（批 #73 T1，用户裁定②）：本机回执 compute 非 done = 本次交付数据未刷新——
+    # 不拉交付。拉了就是把上一次运算的旧结果当本次结果呈现（正是用户指出的错误形态）；
+    # 失败面显式呈现（delivery.skipped + 可读原因），不折成「同步完成且已刷新」（业务门 R8）。
+    cm = receipt.get("compute") if isinstance(receipt.get("compute"), dict) else None
+    cm_status = str((cm or {}).get("status") or "")
+    if cm_status != "done":
+        _why = {
+            "busy": "本机后台作业进行中（开始运算/导入/重置未结束），本次同步未触发重算",
+            "error": "本机重算失败：%s" % ((cm or {}).get("reason") or "原因未回显"),
+            "skipped": "本机按旧口径处理（请求未声明 compute），未触发重算",
+        }.get(cm_status, "本机未回显 compute 读数（本机版本过旧，未实现同步触发运算）")
+        return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
+                              delivery={"skipped": "compute_" + (cm_status or "missing"),
+                                        "reason": _why + "——本次不拉交付（旧结果不冒充新结果）；处理完成后请再点一次「数据同步」"})
     # 增量门（用户 2026-12-16 ②「本地端无新增则不覆盖重拉」）：回执源指纹与最近落表指纹相同
     # → 不拉不覆盖，平台既有交付数据（含已提取摘要）不被本机降级重算污染；
     # 指纹随源输入变化（新邮件/挂接/决策执行），摘要重算不改指纹。
@@ -447,7 +471,12 @@ def _store_delivery(db: Session, batch_id: str, payload: dict, source_fingerprin
     # 保留列位不写入；权威源 = aggregation_decisions 账本，读数由合并层覆盖
     # （app.services.delivery_current，§5.2）。
     db.commit()
-    return {"projects": n_p, "project_timelines": n_pt, "topics": n_t, "topic_timelines": n_tt}
+    summary = {"projects": n_p, "project_timelines": n_pt, "topics": n_t, "topic_timelines": n_tt}
+    # 主数据缺名项目号（批 #73 T5）：本机响亮留痕 + 随落表摘要上浮，平台状态条呈现（不静默）
+    _gaps = [str(x) for x in (payload.get("name_gaps") or []) if str(x).strip()]
+    if _gaps:
+        summary["name_gaps"] = _gaps
+    return summary
 
 
 def _decisions_csv_text(db: Session):
@@ -536,6 +565,20 @@ def _merged_day_out(t: dict) -> dict:
     return out
 
 
+def _card_name_status(card: dict, p) -> tuple:
+    """卡面名称/状态取法（批 #73 T6，用户裁定①「平台下发清单为权威」+ 裁定③「都要显示」）：
+    平台 `project` 主数据行优先（主数据权威在平台侧，显示面跟着权威走，不再依赖本机快照）；
+    主数据无此行/字段空白 → 退合并层有效快照（delivery_current 已按「空值不覆盖非空值」聚合
+    历史批次）。#73 的两处缺陷形态——空名卡与陈旧状态卡——都是「卡片显示依赖本机快照」的产物。"""
+    _dn = card.get("display_name") or ""
+    _ds = card.get("display_status") or ""
+    if p is not None:
+        nm = (p.name or "").strip()
+        st = (p.status or "").strip()
+        return (nm or _dn), (st or _ds)
+    return _dn, _ds
+
+
 @router.get("/projects")
 def list_project_cards(
     db: Session = Depends(get_db),
@@ -563,9 +606,10 @@ def list_project_cards(
         p = pmap.get(r.project_no)
         tls_out, dyn = _clean_reject_display(tls_out, r.latest_dynamic,
                                             has_reject=("project", r.project_no) in rej_targets)  # 否决出清（2026-12-16 ③）
+        _nm, _st = _card_name_status(card, p)   # 批 #73 T6：名称/状态以平台主数据为权威源
         out.append({
-            "project_no": r.project_no, "project_name": r.project_name,
-            "platform_status": r.platform_status, "current_stage": r.current_stage,
+            "project_no": r.project_no, "project_name": _nm,
+            "platform_status": _st, "current_stage": r.current_stage,
             "latest_dynamic": dyn, "email_count": r.email_count,
             "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
             "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
@@ -694,9 +738,10 @@ def list_archive(
         latest = max(days, key=lambda x: x.get("decided_at") or "")
         _rows, dyn = _clean_reject_display(days, r.latest_dynamic,
                                           has_reject=("project", r.project_no) in rej_targets)
+        _nm, _st = _card_name_status(card, p)   # 批 #73 T6：决策库同口径（名称/状态以平台主数据为准）
         projects.append({
-            "project_no": r.project_no, "project_name": r.project_name,
-            "platform_status": r.platform_status, "current_stage": r.current_stage,
+            "project_no": r.project_no, "project_name": _nm,
+            "platform_status": _st, "current_stage": r.current_stage,
             "latest_dynamic": dyn, "email_count": r.email_count,
             "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
             "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,

@@ -122,8 +122,10 @@ def test_sync_send_real_receipt_passthrough(client, monkeypatch):
     class _Resp:
         status_code = 200
         def json(self):
+            # 批 #73 T1：本机同步链现在带 compute 读数（done = 已按新清单重算，平台才拉交付）
             return {"batch_id": "20261214-220000", "accepted": True, "added": 3, "updated": 1,
-                    "deleted": 0, "warning": "", "reason": ""}
+                    "deleted": 0, "warning": "", "reason": "",
+                    "compute": {"status": "done", "reads": {"threads": 0, "new_mails": 0}}}
 
     captured = {}
 

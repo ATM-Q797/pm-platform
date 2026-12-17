@@ -12,6 +12,12 @@ import io
 HEAD_PROJECTS = "project_no,category,name,owner,market,plan_start,plan_end,platform_status,stage_no"
 HEAD_TOPICS = "topic_code,显示名,判据描述,主题词,排除词,发件人,是否启用"
 
+# 批 #73 T1：本机同步链现在串联「重建主数据 → 裁定 → 增量重算」，一段回执必带 compute 读数。
+# done = 重算完成（平台据此才拉交付）；夹具统一注入本值，非 done 三态另有专节用例钉。
+COMPUTE_DONE = {"status": "done",
+                "reads": {"new_mails": 0, "stock_mids": 0, "threads": 0,
+                          "threadless": 0, "watermarks": "unchanged"}}
+
 
 def _make_project(db_session, code="P-2026-001", name="智能终端研发", n_phases=2):
     from app.models import Phase, Project
@@ -170,7 +176,8 @@ def test_sync_send_stores_delivery_and_lights_cards(client, monkeypatch):
     class _Post:
         status_code = 200
         def json(self):
-            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0}
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "compute": COMPUTE_DONE}
 
     class _Get:
         status_code = 200
@@ -206,7 +213,8 @@ def test_delivery_fetch_failure_keeps_ok_with_delivery_error(client, monkeypatch
     class _Post:
         status_code = 200
         def json(self):
-            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0}
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "compute": COMPUTE_DONE}
 
     def _boom(url, params=None, timeout=None):
         raise httpx.ConnectError("refused")
@@ -234,7 +242,8 @@ def _seed_delivery(client, monkeypatch, payload=None):
     class _Post:
         status_code = 200
         def json(self):
-            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0}
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "compute": COMPUTE_DONE}
 
     class _Get:
         status_code = 200
@@ -433,7 +442,7 @@ def test_sync_send_incremental_gate_skips_when_no_new_source(client, monkeypatch
         status_code = 200
         def json(self):
             return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
-                    "source_fingerprint": state["fp"]}
+                    "source_fingerprint": state["fp"], "compute": COMPUTE_DONE}
 
     def _get(url, params=None, timeout=None):
         gets.append(url)
@@ -520,3 +529,188 @@ def test_local_confirmed_topic_card_in_archive(client, monkeypatch):
     assert card["confirm_status"] == "local_confirmed"
     assert card["confirmed_by"] is None and card["confirmed_at"] is None
     assert card["timelines"] and card["timelines"][0]["timeline_day"] == "2026-12-14"
+
+
+# ── 批 #73：同步触发运算闸（T1）+ 交付缺口暴露（T5）+ 卡面名称/状态权威源（T6）──
+# COMPUTE_DONE 夹具在本档顶部定义（既有 sync-send 用例与本节同用，不二次定义）
+
+
+def _q73_mock(client, monkeypatch, receipt_extra, gets, pid="pm-q73"):
+    """发包 mock 工厂：receipt_extra 决定本机一段回执形态（compute 三态 / 整键缺失）；
+    pid 逐用例独用（同 platform_id 重复建端点会 409）；返回 pd 模块（常量断言用）。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": pid, "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    **receipt_extra}
+
+    def _get(url, params=None, timeout=None):
+        gets.append(url)
+        class _G:
+            status_code = 200
+            def json(self):
+                return _delivery_payload()
+        return _G()
+
+    monkeypatch.setattr(pd.httpx, "post",
+                        lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
+    monkeypatch.setattr(pd.httpx, "get", _get)
+    return pd
+
+
+def test_sync_send_compute_busy_skips_delivery(client, monkeypatch):
+    """T1 业务门：本机 compute=busy（后台作业占用，未重算）→ 本次不拉交付——
+    把上一次运算的旧结果当本次结果呈现正是用户 2026-12-17 裁定②要消灭的形态。"""
+    gets = []
+    _q73_mock(client, monkeypatch, {"compute": {"status": "busy", "reason": "本机后台作业进行中"}}, gets)
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["ok"] is True                       # 包已入档，不算发包失败
+    assert body["delivery"]["skipped"] == "compute_busy"
+    assert "再点一次" in body["delivery"]["reason"]
+    assert gets == []                               # 未拉交付
+    assert client.get("/api/process-data/projects").json()["projects"] == []
+
+
+def test_sync_send_compute_error_and_missing_skip(client, monkeypatch):
+    """T1：本机重算失败 / 旧版本本机无 compute 读数 → 同样不拉交付，原因可读上浮。"""
+    gets = []
+    _q73_mock(client, monkeypatch,
+              {"compute": {"status": "error", "reason": "RuntimeError: 保留制守卫失败"}}, gets)
+    b1 = client.post("/api/process-data/sync-send", json={}).json()
+    assert b1["delivery"]["skipped"] == "compute_error"
+    assert "保留制守卫失败" in b1["delivery"]["reason"]
+
+    _q73_mock(client, monkeypatch, {}, gets, pid="pm-q73c")   # 无 compute 键（旧版本机）
+    gets_before = len(gets)
+    b2 = client.post("/api/process-data/sync-send", json={}).json()
+    assert b2["delivery"]["skipped"] == "compute_missing"
+    assert "本机版本过旧" in b2["delivery"]["reason"]
+    assert len(gets) == gets_before                 # 仍未拉交付
+
+
+def test_sync_send_params_carry_compute_and_timeout(client, monkeypatch):
+    """T1 契约面：请求参数.json 携带 compute=increment（用户裁定②「下发几个包还有运算要求」），
+    发包超时用 SYNC_COMPUTE_TIMEOUT（重算分钟级，不再是 30s）。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q73t", "system_host": "127.0.0.1", "system_port": 8765})
+    captured = {}
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "compute": COMPUTE_DONE}
+
+    def _post(url, content=None, headers=None, timeout=None, **_kw):
+        if str(url).endswith("/api/platform/sync"):
+            captured["body"] = content or b""
+            captured["timeout"] = timeout
+        return _Post()
+
+    class _G:
+        status_code = 200
+        def json(self):
+            return _delivery_payload()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _G())
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert '"compute": "increment"' in captured["body"].decode("utf-8", "ignore")
+    assert captured["timeout"] == pd.SYNC_COMPUTE_TIMEOUT
+    assert body["delivery"]["projects"] == 1        # done 态正常拉交付
+
+
+def test_store_delivery_surfaces_name_gaps(client, monkeypatch):
+    """T5：本机载荷 name_gaps（主数据缺名项目号）随落表摘要上浮到平台状态条，不静默。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q73g", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "compute": COMPUTE_DONE}
+
+    class _G:
+        status_code = 200
+        def json(self):
+            p = _delivery_payload()
+            p["name_gaps"] = ["91"]
+            return p
+
+    monkeypatch.setattr(pd.httpx, "post",
+                        lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _G())
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["delivery"]["name_gaps"] == ["91"]
+
+
+def test_project_card_name_status_prefer_platform_master(client, monkeypatch, db_session):
+    """T6（用户裁定①③）：交付快照名称/状态为空 → 卡面取平台 project 主数据现行值——
+    主数据权威在平台侧，显示面不再依赖本机陈旧快照。"""
+    from app.models import Project
+    payload = _delivery_payload()
+    payload["projects"][0]["project_name"] = ""
+    payload["projects"][0]["platform_status"] = ""
+    _seed_delivery(client, monkeypatch, payload)
+    db_session.add(Project(code="P-D1", name="平台主数据名", category="新需求", owner="张三",
+                           market="国内", status="已完成"))
+    db_session.commit()
+    p = client.get("/api/process-data/projects").json()["projects"][0]
+    assert p["project_name"] == "平台主数据名"
+    assert p["platform_status"] == "已完成"
+    r = client.post("/api/process-data/decisions", json={
+        "target_type": "project", "target_code": "P-D1",
+        "timeline_day": "2026-12-14", "decision": "confirm"})
+    assert r.status_code == 200
+    ap = client.get("/api/process-data/archive").json()["projects"][0]
+    assert ap["project_name"] == "平台主数据名"      # 决策库同口径
+
+
+def test_merged_snapshot_empty_name_keeps_earlier_batch_name(client, monkeypatch):
+    """T6：跨批合并空值不覆盖非空值——批 2 的空名快照不得盖掉批 1 的有效名称
+    （#73 诊断的「101/104 白天批有名字、23:16 空名批盖掉」路径封堵）。
+    平台 project 表无 P-D1 行 → 主数据优先面不命中，考验的正是快照聚合层。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q73m", "system_host": "127.0.0.1", "system_port": 8765})
+    seen = {"n": 0}
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "q73-%d" % seen["n"], "accepted": True, "added": 0,
+                    "updated": 0, "deleted": 0, "compute": COMPUTE_DONE}
+
+    def _post(url, content=None, headers=None, timeout=None, **_kw):
+        if str(url).endswith("/api/platform/sync"):
+            seen["n"] += 1
+        return _Post()
+
+    def _get(url, params=None, timeout=None):
+        p = _delivery_payload()
+        if seen["n"] == 2:
+            p["projects"][0]["project_name"] = ""
+            p["projects"][0]["platform_status"] = ""
+
+        class _G:
+            status_code = 200
+            def json(self):
+                return p
+        return _G()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    monkeypatch.setattr(pd.httpx, "get", _get)
+    client.post("/api/process-data/sync-send", json={})
+    client.post("/api/process-data/sync-send", json={})
+    assert seen["n"] == 2                            # 两批确已落账（同秒两发靠微秒批次号分开）
+    pj = client.get("/api/process-data/projects").json()["projects"]
+    assert len(pj) == 1
+    assert pj[0]["project_name"] == "交付项目一"
+    assert pj[0]["platform_status"] == "进行中"

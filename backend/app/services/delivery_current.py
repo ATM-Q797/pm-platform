@@ -103,8 +103,17 @@ def merged_projects(db: Session) -> list:
     out = []
     proj_rows = list(db.scalars(select(DeliveryProject).order_by(DeliveryProject.id)))
     latest: dict = {}
+    # 快照有效名/态（批 #73 T6）：最新批胜出但**空值不覆盖非空值**（#73 诊断的空名快照盖掉
+    # 好名的路径封堵）；端点再叠加平台 project 主数据优先（用户裁定①「平台下发清单为权威」）。
+    # 只在输出 dict 里带 display_* 键，不写回 ORM 行（合并层对账本零突变）。
+    eff_name: dict = {}
+    eff_status: dict = {}
     for r in proj_rows:                     # 按 id 升序遍历，后写胜出 = 最新出现批次
         latest[r.project_no] = r
+        if (r.project_name or "").strip():
+            eff_name[r.project_no] = r.project_name
+        if (r.platform_status or "").strip():
+            eff_status[r.project_no] = r.platform_status
     for no, r in latest.items():
         if no in removed:
             continue
@@ -124,7 +133,9 @@ def merged_projects(db: Session) -> list:
                 "_source_batch": t.batch_id,
             }, decs))
         tls.sort(key=lambda x: x["timeline_day"], reverse=True)
-        out.append({"project": r, "timelines": tls})
+        out.append({"project": r, "timelines": tls,
+                    "display_name": eff_name.get(no, r.project_name or ""),
+                    "display_status": eff_status.get(no, r.platform_status or "")})
     out.sort(key=lambda x: x["project"].id)
     return out
 

@@ -27,8 +27,9 @@ _default_workers = multiprocessing.cpu_count() * 2 + 1
 workers = int(os.environ.get("WORKERS", str(_default_workers)))
 worker_class = "uvicorn.workers.UvicornWorker"
 
-# 超时：Gantt 图表等复杂接口可能较慢，给足时间
-timeout = int(os.environ.get("WORKER_TIMEOUT", "120"))
+# 超时：Gantt 图表等复杂接口可能较慢；批 #73 同步即运算——sync-send 端点内部串行
+# 「发包 600s（SYNC_COMPUTE_TIMEOUT，含本机重算）+ 交付拉取 30s + ACK 30s」，worker 超时须覆盖 660s
+timeout = int(os.environ.get("WORKER_TIMEOUT", "720"))
 graceful_timeout = 30
 
 # Worker 自动重启（防止内存泄漏）

@@ -39,6 +39,8 @@ export interface SyncSendResult {
     deleted?: number
     warning?: string
     reason?: string
+    /** 批 #73 T1：同步触发运算读数（done/busy/error/skipped）——非 done 时后端不拉交付 */
+    compute?: { status?: string; reason?: string; reads?: Record<string, unknown> }
     [k: string]: unknown
   }
   error?: string | null
@@ -50,10 +52,12 @@ export interface SyncSendResult {
     project_timelines?: number
     topics?: number
     topic_timelines?: number
-    /** 增量门跳过态：no_new_data */
+    /** 增量门跳过态：no_new_data；批 #73 未重算态：compute_busy / compute_error / compute_missing */
     skipped?: string
     reason?: string
     kept_batch_id?: string
+    /** 批 #73 T5：本机主数据缺名的项目号（随落表摘要上浮，状态条呈现不静默） */
+    name_gaps?: string[]
   } | null
   delivery_error?: string | null
 }
@@ -108,8 +112,11 @@ export async function testHandshake(id: number): Promise<HandshakeResult> {
 }
 
 /** 数据同步发包（P4-pre）：组 5 文件包 → 发本机 /api/platform/sync → 一段回执。
- *  后端在同一请求里串行做「发包 30s + 交付拉取 30s」两次下游调用，本请求超时放宽到 90s。 */
+ *  批 #73 T1（用户裁定②）：本机收包链现在串联「重建主数据 → 裁定 → 增量重算」，
+ *  后端串行链预算 = 发包 600s（SYNC_COMPUTE_TIMEOUT，重算分钟级）+ 交付拉取 30s + ACK 30s = 660s；
+ *  本请求超时取 720s（链预算 + 60s slack；反代部署面同步抬窗，nginx proxy_read_timeout 700s /
+ *  gunicorn WORKER_TIMEOUT 720，#73 评审 #1/#9），重算期间按钮保持 loading。 */
 export async function syncSend(payload: { endpoint_id?: number; dry_run?: boolean } = {}): Promise<SyncSendResult> {
-  const { data } = await client.post<SyncSendResult>('/process-data/sync-send', payload, { timeout: 90000 })
+  const { data } = await client.post<SyncSendResult>('/process-data/sync-send', payload, { timeout: 720000 })
   return data
 }

@@ -180,7 +180,9 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 120s;
+        # 批 #73 同步即运算：sync-send 含本机重算（后端链最坏 660s），读/写窗均须 ≥700s（评审 #10 补齐 send 向）
+        proxy_read_timeout 700s;
+        proxy_send_timeout 700s;
         client_max_body_size 20m;
     }
 }
