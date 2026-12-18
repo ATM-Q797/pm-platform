@@ -26,6 +26,7 @@ dist/
 
 # 本地开发运行产物（api.log 运行日志 / run_api.cmd 本机启动脚本 / web.log 前端日志）
 backend/api.log
+backend/api_run.log
 backend/run_api.cmd
 web.log
 
@@ -42,6 +43,11 @@ deploy/backup.conf
 # 样例数据（含真实业务数据，不入库）
 样例/
 
+# 宣传视频制作实验目录（2026-12-04 旧实验，含 node_modules 19MB + 录制视频 28MB + 真实业务截屏，共 ~64MB；
+# 二进制写进 git 历史不可逆，整目录按运行/实验态锁出，owner 会话若需入库用 git add -f）
+docs/promo-video/
+
 # 工作区工具状态（不入库）
 .thincoder/
+.workbuddy/
 METHODOLOGY.md
