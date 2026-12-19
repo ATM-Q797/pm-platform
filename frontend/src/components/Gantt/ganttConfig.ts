@@ -87,8 +87,14 @@ export function applyGanttConfig(gantt: GanttInstance) {
     // 负责人列：通过 template 渲染任务的 assignee_names 字段（在 GanttChart 里注入）
     { name: 'assignees', label: '负责人', width: 120, align: 'center',
       template: (task: any) => task.assignee_names || '' },
-    { name: 'start_date', label: '开始', width: 90, align: 'center' },
-    { name: 'duration', label: '工期', width: 60, align: 'center' },
+    { name: 'start_date', label: '开始', width: 90, align: 'center',
+      // 动态信息行（dynamic_days 标记）开始列显空（设计 §3.3）；其余行返回字段值
+      // （task.start_date 为 Date → dhtmlx 经 date_grid 格式化 = 原生同形，逐字不变；
+      // 不可返回 undefined——es.js 列渲染 g==null 时置空串，会把既有行也清空）
+      template: (task: any) => (task.dynamic_days ? '' : task.start_date) },
+    { name: 'duration', label: '工期', width: 60, align: 'center',
+      // 同款分支：动态行 duration=1 不显示「1」；其余行返回字段值（数字直渲 = 原生同形）
+      template: (task: any) => (task.dynamic_days ? '' : task.duration) },
   ]
 
   // 时间轴尺度：dhtmlxGantt 10.0 使用 gantt.config.scales（数组）。
@@ -98,9 +104,14 @@ export function applyGanttConfig(gantt: GanttInstance) {
     { unit: 'week', step: 1, format: weekInMonthFormat },
   ]
 
-  // task_class：按状态着色 + 返工标记 + 关键路径高亮
+  // task_class：按状态着色 + 返工标记 + 关键路径高亮 + 动态行隐形条
   gantt.templates.task_class = function (_start: any, _end: any, task: any) {
     const classes: string[] = []
+    // 动态信息行：隐形甘特条——模板面不渲染条体，行仅作刻度块纵向定位锚（设计 §3.2；
+    // addTaskLayer 社区版不可用——库外已查，刻度块由 dynamicDots.ts 自绘）
+    if (task.dynamic_days) {
+      classes.push('gantt-task-dynamic')
+    }
     if (task.type === 'task') {
       if (task.status && STATUS_CLASS[task.status]) {
         classes.push(STATUS_CLASS[task.status])

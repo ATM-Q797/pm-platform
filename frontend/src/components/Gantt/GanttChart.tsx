@@ -1,8 +1,11 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { Modal } from 'antd'
 import { applyGanttConfig, setScale, setCriticalHighlight } from './ganttConfig'
 import { setupPan, cleanupPan } from './panUtils'
 import { drawTodayMarker } from './todayMarker'
+import { drawDynamicDots, setDynamicDotClickHandler, clearDynamicDots } from './dynamicDots'
 import { getProjectGantt, getProject, getCriticalPath } from '../../api/projects'
+import type { GanttDynamicDay } from '../../types'
 import { createDependency, deleteDependency } from '../../api/phases'
 import { listResources } from '../../api/resources'
 import 'dhtmlx-gantt/codebase/dhtmlxgantt.css'
@@ -36,6 +39,11 @@ export default function GanttChart({ projectId, scale = 'week', showCritical = f
   readonlyRef.current = readonly
   // 缓存关键路径 phase id（避免重复请求）
   const criticalIdsRef = useRef<Set<number> | null>(null)
+  // 动态信息行（决策库已确认日）：行 id 与日详情缓存（重绘时机复用，避免逐次遍历 gantt 数据）
+  const dynRowIdRef = useRef<number>(0)
+  const dynDaysRef = useRef<GanttDynamicDay[]>([])
+  // 刻度块点击弹窗状态（该日 dynamic_days 载荷原样；展示面仅摘要 + 关键人，见下方 Modal）
+  const [dynDay, setDynDay] = useState<GanttDynamicDay | null>(null)
 
   // 切换关键路径开关：开 → 请求并高亮；关 → 清除高亮
   useEffect(() => {
@@ -102,6 +110,10 @@ export default function GanttChart({ projectId, scale = 'week', showCritical = f
           getProjectGantt(projectId), getProject(projectId), listResources(),
         ])
         if (destroyed) return
+        // 动态信息行（决策库已确认日，后端 build_gantt 注入）：缓存行 id 与日详情供重绘时机复用
+        const dynTask = (ganttData.data as any[]).find((t) => Array.isArray(t.dynamic_days) && t.dynamic_days.length > 0)
+        dynRowIdRef.current = dynTask ? Number(dynTask.id) : 0
+        dynDaysRef.current = dynTask?.dynamic_days || []
         // 初始开关打开：请求关键路径并准备高亮（render 时生效）
         if (showCriticalRef.current) {
           try {
@@ -133,10 +145,27 @@ export default function GanttChart({ projectId, scale = 'week', showCritical = f
         // 今天标记线：dhtmlx-gantt 10.0 社区版无内置 marker 插件，
         // 用 posFromDate 算出今天在时间轴上的 X 坐标，自绘一条竖线。
         drawTodayMarker(gantt, containerRef.current)
+        // 动态刻度块（决策库已确认日）：初始渲染后按动态行节点锚定自绘（设计 §3.2）
+        drawDynamicDots(gantt, containerRef.current, dynRowIdRef.current, dynDaysRef.current)
 
         // 空白处拖动平移：在时间轴空白区按住左键拖动，实现左右平移。
         // 必须在 gantt.init() 之后注册（此时 .gantt_data_area DOM 已创建）。
         setupPan(gantt, containerRef.current)
+
+        // 刻度块重绘时机（设计 §3.2 + 实施轮核实结论）：onGanttRender 渲染兑底 + onGanttScroll
+        // 滚动驱动行节点重建（smart_rendering 下滚动重建行 DOM 不经 onGanttRender——
+        // dhtmlxgantt.js keyboard_navigation 钩 _redrawTasks 先例实证），两者补齐滚动重绘。
+        const redrawDots = () => {
+          if (!destroyed && containerRef.current) {
+            drawDynamicDots(gantt, containerRef.current, dynRowIdRef.current, dynDaysRef.current)
+          }
+        }
+        const ganttRenderH = gantt.attachEvent('onGanttRender', () => setTimeout(redrawDots, 0))
+        handlers.push(ganttRenderH)
+        const ganttScrollH = gantt.attachEvent('onGanttScroll', () => setTimeout(redrawDots, 0))
+        handlers.push(ganttScrollH)
+        // 刻度块点击 → 弹该日摘要（模块级回调注入；组件卸载 clearDynamicDots 置 null）
+        setDynamicDotClickHandler((day) => setDynDay(day))
       } catch (e) {
         console.error('GanttChart 初始化失败:', e)
       }
@@ -160,22 +189,52 @@ export default function GanttChart({ projectId, scale = 'week', showCritical = f
       destroyed = true
       containerRef.current?.removeEventListener('click', handleContainerClick)
       cleanupPan()
+      clearDynamicDots(containerRef.current)  // 刻度块清除 + 点击回调解绑（防悬挂引用）
       if (gantt) { for (const h of handlers) gantt.detachEvent(h); gantt.clearAll() }
     }
   }, [projectId])
 
-  // 尺度切换：scale 变化时调用 setScale 重新渲染时间轴，并重绘今天标记线
+  // 尺度切换：scale 变化时调用 setScale 重新渲染时间轴，并重绘今天标记线与动态刻度块
   useEffect(() => {
     if (ganttRef.current) {
       setScale(ganttRef.current, scale)
-      // setScale 内部调了 render()，这里在渲染后重绘标记线（新坐标）
+      // setScale 内部调了 render()，这里在渲染后重绘标记线与刻度块（新坐标，AC5 三尺度对准）
       if (containerRef.current) {
-        setTimeout(() => drawTodayMarker(ganttRef.current, containerRef.current!), 0)
+        setTimeout(() => {
+          drawTodayMarker(ganttRef.current, containerRef.current!)
+          drawDynamicDots(ganttRef.current, containerRef.current!, dynRowIdRef.current, dynDaysRef.current)
+        }, 0)
       }
     }
   }, [scale])
 
-  return <div ref={containerRef} className="pm-gantt-container" style={{ width: '100%', height: 'clamp(420px, calc(100vh - 380px), 900px)' }} />
+  return (
+    <div>
+      <div ref={containerRef} className="pm-gantt-container" style={{ width: '100%', height: 'clamp(420px, calc(100vh - 380px), 900px)' }} />
+
+      {/* 动态刻度块弹窗（AC6）：仅展示当日摘要 + 关键人两块（邮件主题与确认人不展示，用户 2026-12-18 二次裁定；类型 GanttDynamicDay 载荷零触碰）；空值显示「—」 */}
+      <Modal
+        title={dynDay ? `动态 · ${dynDay.timeline_day}` : '动态'}
+        open={dynDay !== null}
+        onCancel={() => setDynDay(null)}
+        footer={null}
+        width={520}
+      >
+        {dynDay && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13.5, lineHeight: 1.7 }}>
+            <div>
+              <div style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>当日摘要</div>
+              <div>{dynDay.timeline_summary?.trim() || '—'}</div>
+            </div>
+            <div>
+              <div style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>关键人</div>
+              <div>{dynDay.key_owner?.trim() || '—'}</div>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  )
 }
 
 // dhtmlxGantt link type 映射："0"→FS "1"→SS "2"→FF "3"→SF
@@ -183,7 +242,3 @@ function mapLinkType(type: string): string {
   const map: Record<string, string> = { '0': 'FS', '1': 'SS', '2': 'FF', '3': 'SF' }
   return map[type] || 'FS'
 }
-
-/**
- * 甘特图渲染完成后的回调（今日标记由共享 drawTodayMarker 绘制，见 todayMarker.ts）
- */

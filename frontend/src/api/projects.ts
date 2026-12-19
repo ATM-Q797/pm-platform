@@ -1,5 +1,5 @@
 import client from './client'
-import type { Project, ProjectCreate, ProjectUpdate, ProjectDetail, GanttData, HealthStatus, ProjectTrend } from '../types'
+import type { Project, ProjectCreate, ProjectUpdate, ProjectDetail, GanttData, HealthStatus, ProjectTrend, ProjectDynamics } from '../types'
 
 export async function listProjects(params?: {
   status?: string
@@ -67,6 +67,13 @@ export async function setFavorite(id: number, favorited: boolean): Promise<void>
 /** 单项目健康度（8-2）：详情页用；搁置项目后端 409（前端 catch 后隐藏区块） */
 export async function getProjectHealth(id: number): Promise<HealthStatus> {
   const { data } = await client.get<HealthStatus>(`/projects/${id}/health`)
+  return data
+}
+
+/** 单项目动态读数（决策库已确认面，与 /api/process-data/archive 同源）：
+ * 无已确认数据 → 空形状（latest_dynamic 空串、days 空列表）；调用方 catch 后隐藏区块（健康度同模式） */
+export async function getProjectDynamics(id: number): Promise<ProjectDynamics> {
+  const { data } = await client.get<ProjectDynamics>(`/projects/${id}/dynamics`)
   return data
 }
 

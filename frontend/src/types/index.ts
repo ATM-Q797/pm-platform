@@ -230,6 +230,15 @@ export interface Template {
 }
 
 // ---------- 甘特图数据（dhtmlxGantt 格式）----------
+export interface GanttDynamicDay {
+  timeline_day: string // YYYY-MM-DD（刻度块定位锚）
+  timeline_summary?: string | null
+  key_owner?: string | null
+  mail_subject?: string | null
+  decided_at?: string | null
+  decided_by?: string | null
+}
+
 export interface GanttTask {
   id: number
   text: string
@@ -247,6 +256,18 @@ export interface GanttTask {
   owner_name?: string | null // 项目行：负责人姓名
   assignee_names?: string | null // 阶段行：参与人姓名
   project_id?: number | null // 行归属项目 id（点击跳详情用）
+  // 动态信息行扩展（仅单项目甘特 build_gantt 注入的动态行携带，决策库已确认日详情；
+  // 总览/资源甘特不消费，序列化 null 同 additive 先例——与 backend schemas/project.py 同口径）
+  dynamic_days?: GanttDynamicDay[] | null
+  // 动态行聚合排除标记（仅动态行 True；dhtmlx 项目行子行日期聚合按 unscheduled 排除——
+  // 与 backend schemas/project.py 同口径 additive）
+  unscheduled?: boolean | null
+}
+
+// 项目视图动态读数（US1 概览「最新动态」行数据源；无数据 → 空形状）
+export interface ProjectDynamics {
+  latest_dynamic: string
+  days: GanttDynamicDay[]
 }
 
 export interface GanttLink {

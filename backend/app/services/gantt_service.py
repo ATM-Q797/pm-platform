@@ -13,7 +13,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Dependency, Phase, Project
-from app.schemas import GanttData, GanttLink, GanttTask
+from app.schemas import GanttData, GanttDynamicDay, GanttLink, GanttTask
+from app.services.project_dynamics import project_dynamics
 
 # dhtmlxGantt link type 映射
 _LINK_TYPE_MAP = {"FS": "0", "SS": "1", "FF": "2", "SF": "3"}
@@ -51,6 +52,32 @@ def build_gantt(db: Session, project_id: int) -> GanttData | None:
             open=True,
         )
     ]
+
+    # 动态信息行（批 决策库数据入项目视图-2026-12-18 T3，设计 §2.3）：该项目在决策库有 ≥1 个
+    # 已确认日时注入——位置紧随项目行、先于全部阶段行（树形渲染天然「项目主行之下、阶段之上」，AC4）；
+    # id 取负数十亿区段 -(10**9 + project_id)（与项目行 -project_id、阶段行正 phase.id 零冲突）；
+    # dynamic_days 携全部已确认日详情（圆点定位与弹窗内容单请求单源）。读数出自组装单源
+    # project_dynamics（R1 与 /archive 同一读数）；无已确认数据 → 不注入（AC8 数据侧零痕迹）。
+    # unscheduled=True（评审 round1 🔴#1）：dhtmlx 把项目行子行日期聚合进项目条
+    # （resetProjectDates @ onBeforeRefreshAll）——不排除则最早确认日早于 plan_start 时
+    # 项目行条体被拉移，违背设计 §3.3「对既有行渲染逐字不变」；unscheduled 行被聚合器
+    # isUnscheduledTask 分支排除，行节点照常渲染（圆点锚定不受影响），条本就隐形（§3.2）。
+    dyn = project_dynamics(db, project)
+    if dyn["days"]:
+        tasks.append(
+            GanttTask(
+                id=-(10**9 + project_id),
+                text="动态信息",
+                start_date=min(d["timeline_day"] for d in dyn["days"]),  # 最早确认日（行条几何不被消费，仅作行载体）
+                duration=1,  # dhtmlx 至少 1 天
+                progress=0,
+                parent=project_row_id,
+                type="task",
+                open=True,
+                unscheduled=True,
+                dynamic_days=[GanttDynamicDay(**d) for d in dyn["days"]],
+            )
+        )
 
     for ph in sorted(phases, key=lambda p: p.sequence):
         start = ph.plan_start or ph.actual_start

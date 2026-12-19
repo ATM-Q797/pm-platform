@@ -4,6 +4,8 @@
 - GET  /api/process-data/export/topics    专题清单.csv（协议 §三 7 列，topic_master 全行）
 - GET  /api/process-data/topics/master    专题主数据列表（P3）
 - POST /api/process-data/topics/master    专题录入（topic_code 重复 → 409，对齐 E2002 语义）
+- 卡行集组装单源 = app/services/project_dynamics.py（批 决策库数据入项目视图-2026-12-18 T1）——
+  archive/projects/topics 三端点薄壳调用，响应逐字段零变化（既有 pytest 面钉）。
 
 权限：全部 admin（用户 2026-12-11「相关功能权限仅admin」裁定）。
 编码：全部 CSV = UTF-8 with BOM（协议 §三「Excel 直开」）；转义交 csv 模块（RFC 4180，
@@ -43,6 +45,13 @@ from app.models import (
 from app.schemas.process_data import DecisionCreate, TopicMasterCreate, TopicMasterOut
 from app.schemas.sync_endpoint import SyncSendRequest, SyncSendResult
 from app.services import delivery_current
+from app.services.project_dynamics import (
+    archived_project_cards,
+    archived_topic_cards,
+    card_name_status as _card_name_status,
+    pending_project_cards,
+    pending_topic_cards,
+)
 from app.services.sync_endpoint_migration import ensure_migrated
 
 router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"])
@@ -674,100 +683,17 @@ def _ensure_fp_column(db: Session) -> None:
     _FP_READY.add(key)
 
 
-def _reject_targets(db: Session) -> set:
-    """账本里有 reject 记录的 (target_type, target_code) 集——被否决日的行随下批消失后，
-    卡是否含被拒内容仍须由此判定（否决出清 2026-12-16 ③ 的账本感知面）。"""
-    return {(d.target_type, d.target_code) for d in db.scalars(
-        select(AggregationDecision).where(AggregationDecision.decision == "reject"))}
-
-
-def _clean_reject_display(rows: list, latest_dynamic: str, has_reject: bool = False):
-    """否决出清（用户 2026-12-16 ③「否决的数据不要再在专题内或项目内的最新动态显示」）。
-
-    否决日行内容不上屏（decision=reject 行清 summary/subject/owner，决策角标仍显）；
-    有否决的卡（可见否决行 ∥ 账本 reject 记录）「最新动态」取最新未否决日单句（不拼接多日——
-    形态对齐原单日摘要，自由文本无法摘除被拒片段，重建是唯一可靠口径）；无否决卡原样返回。
-    """
-    if not has_reject and not any(r.get("decision") == "reject" for r in rows):
-        return rows, latest_dynamic
-    out = []
-    for r in rows:
-        if r.get("decision") == "reject":
-            r = dict(r)
-            r["timeline_summary"] = ""
-            r["mail_subject"] = ""
-            r["key_owner"] = ""
-        out.append(r)
-    keep = [r for r in rows if r.get("decision") != "reject"]
-    # 形态对齐原 latest_dynamic（单日摘要）：取最新一个未否决日，不拼接多日（评审 round1 #1）
-    newest = max((r for r in keep if r.get("timeline_summary")),
-                 key=lambda x: x.get("timeline_day") or "", default=None)
-    return out, (newest.get("timeline_summary") if newest else "")
-
-
-def _merged_day_out(t: dict) -> dict:
-    """合并行 → 端点响应行（批 #72 E4：形状 = 现行端点响应，合并层内部批号键不透出）。
-    专题行带 confirm_status（同旧 _topic_timeline_out 形），项目行不带（同旧 _project_timeline_out 形）。"""
-    out = {k: t.get(k) for k in ("timeline_day", "timeline_summary", "key_owner",
-                                 "mail_subject", "message_ids", "decision",
-                                 "decided_at", "decided_by")}
-    if "confirm_status" in t:
-        out["confirm_status"] = t.get("confirm_status")
-    return out
-
-
-def _card_name_status(card: dict, p) -> tuple:
-    """卡面名称/状态取法（批 #73 T6，用户裁定①「平台下发清单为权威」+ 裁定③「都要显示」）：
-    平台 `project` 主数据行优先（主数据权威在平台侧，显示面跟着权威走，不再依赖本机快照）；
-    主数据无此行/字段空白 → 退合并层有效快照（delivery_current 已按「空值不覆盖非空值」聚合
-    历史批次）。#73 的两处缺陷形态——空名卡与陈旧状态卡——都是「卡片显示依赖本机快照」的产物。"""
-    _dn = card.get("display_name") or ""
-    _ds = card.get("display_status") or ""
-    if p is not None:
-        nm = (p.name or "").strip()
-        st = (p.status or "").strip()
-        return (nm or _dn), (st or _ds)
-    return _dn, _ds
-
-
 @router.get("/projects")
 def list_project_cards(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """待审项目卡数据（P4 点亮）：跨批合并层（批 #72 §4.2/§5.2）——页面不再只读最新批，
-    历史数据持续可见（上一批项目随下一批消失的机制落点已退役）。
-
-    batch_id/delivered_at 仍回显最新批（响应形状前端零改动）；卡行集来自合并层：
-    每项目取最新出现批次卡级字段 + 每（项目, 日）最新批日行 + 账本决策覆盖 + 退出排除。
-    """
+    """待审项目卡数据（P4 点亮）：跨批合并层——页面不再只读最新批，历史数据持续可见；
+    薄壳 = pending_project_cards（组装单源 project_dynamics.py，T1 迁出，响应逐字段零变化——pytest 面钉）。"""
     latest_batch = _latest_delivery_batch(db)
-    merged = delivery_current.merged_projects(db)
-    rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）
-    codes = [c["project"].project_no for c in merged]
-    pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
-    out = []
-    for card in merged:
-        r = card["project"]
-        tls_out = [_merged_day_out(t) for t in card["timelines"]]
-        # 全部可审日决策完 → 卡整体从汇聚页消失（设计 §2.2 交互；项目行可审日=全部日）。
-        # 零时间线卡保留展示（按 P4 形态显示「暂无时间线」）——消失条件只覆盖「有可审日且全已决策」。
-        if tls_out and not any(t["decision"] is None for t in tls_out):
-            continue
-        p = pmap.get(r.project_no)
-        tls_out, dyn = _clean_reject_display(tls_out, r.latest_dynamic,
-                                            has_reject=("project", r.project_no) in rej_targets)  # 否决出清（2026-12-16 ③）
-        _nm, _st = _card_name_status(card, p)   # 批 #73 T6：名称/状态以平台主数据为权威源
-        out.append({
-            "project_no": r.project_no, "project_name": _nm,
-            "platform_status": _st, "current_stage": r.current_stage,
-            "latest_dynamic": dyn, "email_count": r.email_count,
-            "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
-            "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
-            "timelines": tls_out,
-        })
     return {"batch_id": latest_batch.batch_id if latest_batch else "",
-            "delivered_at": latest_batch.delivered_at if latest_batch else "", "projects": out}
+            "delivered_at": latest_batch.delivered_at if latest_batch else "",
+            "projects": pending_project_cards(db)}
 
 
 @router.get("/topics")
@@ -775,30 +701,12 @@ def list_topic_cards(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """待审专题卡数据（P4 点亮）：跨批合并层（批 #72 §4.2/§5.2）——同构（专题码 /（码, 日）），
-    页面不再只读最新批。"""
+    """待审专题卡数据（P4 点亮）：跨批合并层——同构（专题码 /（码, 日）），页面不再只读最新批；
+    薄壳 = pending_topic_cards（组装单源，T1 迁出，响应逐字段零变化）。"""
     latest_batch = _latest_delivery_batch(db)
-    rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）
-    out = []
-    for card in delivery_current.merged_topics(db):
-        r = card["topic"]
-        tls_out = [_merged_day_out(t) for t in card["timelines"]]
-        # 可审日 = confirm_status=auto 的日（交付面 confirm_status 为专题级——协议 §十 timelines[] 无日级字段）；
-        # 无待审日即退场（用户 2026-12-16 ③裁定「审核中内容是我已经确认过的，按规则不应该显示在这」）：
-        # 零可审日的终态卡与「全部可审日已决策」同口径消失（设计 §2.2 交互）——确认日已在决策库展示。
-        reviewable = [t for t in tls_out if t.get("confirm_status") == "auto"]
-        if not any(t["decision"] is None for t in reviewable):
-            continue
-        tls_out, dyn = _clean_reject_display(tls_out, r.latest_dynamic,
-                                            has_reject=("topic", r.topic_code) in rej_targets)  # 否决出清（2026-12-16 ③）
-        out.append({
-            "topic_code": r.topic_code, "topic_name": r.topic_name,
-            "latest_dynamic": dyn, "email_count": r.email_count,
-            "confirm_status": r.confirm_status,
-            "timelines": tls_out,
-        })
     return {"batch_id": latest_batch.batch_id if latest_batch else "",
-            "delivered_at": latest_batch.delivered_at if latest_batch else "", "topics": out}
+            "delivered_at": latest_batch.delivered_at if latest_batch else "",
+            "topics": pending_topic_cards(db)}
 
 
 @router.post("/decisions")
@@ -871,61 +779,14 @@ def list_archive(
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """决策库数据（设计 §四 · P5；批 #72 E4 合并层改造）：账本 confirm 全量跨批展示 +
-    本机确认卡（local_confirmed）语义保留——不再只读最新批，历史数据持续可见（§4.2 平台零窗）。"""
+    """决策库数据（设计 §四 · P5）：账本 confirm 全量跨批展示 + 本机确认卡（local_confirmed）
+    语义保留——不再只读最新批，历史数据持续可见（§4.2 平台零窗）；
+    薄壳 = archived_project_cards / archived_topic_cards（组装单源，T1 迁出——
+    项目视图 dynamics 端点同一读数，R1 不另立口径；响应逐字段零变化——pytest 面钉）。"""
     latest_batch = _latest_delivery_batch(db)
-    merged = delivery_current.merged_projects(db)
-    rej_targets = _reject_targets(db)   # 否决出清账本感知（2026-12-16 ③）：决策库卡最新动态同口径重建
-    codes = [c["project"].project_no for c in merged
-             if any(t["decision"] == "confirm" for t in c["timelines"])]
-    pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
-    projects = []
-    for card in merged:
-        r = card["project"]
-        days = [_merged_day_out(t) for t in card["timelines"] if t["decision"] == "confirm"]
-        if not days:
-            continue
-        p = pmap.get(r.project_no)
-        latest = max(days, key=lambda x: x.get("decided_at") or "")
-        _rows, dyn = _clean_reject_display(days, r.latest_dynamic,
-                                          has_reject=("project", r.project_no) in rej_targets)
-        _nm, _st = _card_name_status(card, p)   # 批 #73 T6：决策库同口径（名称/状态以平台主数据为准）
-        projects.append({
-            "project_no": r.project_no, "project_name": _nm,
-            "platform_status": _st, "current_stage": r.current_stage,
-            "latest_dynamic": dyn, "email_count": r.email_count,
-            "plan_start": p.plan_start.isoformat() if p and p.plan_start else None,
-            "plan_end": p.plan_end.isoformat() if p and p.plan_end else None,
-            "confirmed_by": latest.get("decided_by"), "confirmed_at": latest.get("decided_at"),
-            "timelines": _rows,
-        })
-    topics = []
-    for card in delivery_current.merged_topics(db):
-        r = card["topic"]
-        days = [_merged_day_out(t) for t in card["timelines"] if t["decision"] == "confirm"]
-        # 本机确认卡（批 #71，用户两问②）：local_confirmed 终态不经平台决策、无 confirm 日，
-        # 但属「已确认数据」（设计 §四决策库定位）——入决策库展示（角标「系统端已人工审核通过」）；
-        # 此前 #69 口径界定为两侧均不显示，专题信息在平台无任何可见面。
-        local_card = (r.confirm_status == "local_confirmed") and not days
-        if not days and not local_card:
-            continue
-        if local_card:
-            days = [_merged_day_out(t) for t in card["timelines"]]
-            confirmed_by = confirmed_at = None
-        else:
-            latest = max(days, key=lambda x: x.get("decided_at") or "")
-            confirmed_by, confirmed_at = latest.get("decided_by"), latest.get("decided_at")
-        _rows, dyn = _clean_reject_display(days, r.latest_dynamic,
-                                          has_reject=("topic", r.topic_code) in rej_targets)
-        topics.append({
-            "topic_code": r.topic_code, "topic_name": r.topic_name,
-            "latest_dynamic": dyn, "email_count": r.email_count,
-            "confirm_status": r.confirm_status,
-            "confirmed_by": confirmed_by, "confirmed_at": confirmed_at,
-            "timelines": _rows,
-        })
     return {"batch_id": latest_batch.batch_id if latest_batch else "",
-            "projects": projects, "topics": topics}
+            "projects": archived_project_cards(db),
+            "topics": archived_topic_cards(db)}
 
 
 @router.get("/export/decisions")

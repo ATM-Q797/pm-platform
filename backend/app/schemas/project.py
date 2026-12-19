@@ -107,6 +107,19 @@ class ProjectDetail(ProjectRead):
 
 # ---------- 甘特图数据（dhtmlxGantt 兼容格式）----------
 
+class GanttDynamicDay(BaseModel):
+    """甘特动态信息行的一个已确认日（批 决策库数据入项目视图-2026-12-18 T3，设计 §2.3）。
+
+    字段与项目视图 dynamics 端点日行同形（设计 §2.2 六键）——圆点定位与弹窗内容由甘特数据
+    单请求单源携带，前端零新增请求。"""
+    timeline_day: str  # YYYY-MM-DD（圆点定位锚）
+    timeline_summary: str | None = None
+    key_owner: str | None = None
+    mail_subject: str | None = None
+    decided_at: str | None = None
+    decided_by: str | None = None
+
+
 class GanttTask(BaseModel):
     id: int
     text: str
@@ -123,6 +136,13 @@ class GanttTask(BaseModel):
     owner_name: str | None = None  # 项目行：负责人姓名（总览甘特列显示）
     assignee_names: str | None = None  # 阶段行：参与人姓名（总览甘特列显示）
     project_id: int | None = None  # 行归属项目 id（总览甘特点击跳详情用）
+    # 动态信息行扩展（可选、默认 None——仅单项目甘特 build_gantt 注入的动态行携带：
+    # 圆点定位与弹窗内容单请求单源；总览/资源甘特不消费，序列化 null 同 additive 先例）
+    dynamic_days: list[GanttDynamicDay] | None = None
+    # 动态行聚合排除标记（仅动态行 True；dhtmlx 项目行子行日期聚合 resetProjectDates 按
+    # isUnscheduledTask 排除——不加则最早确认日早于 plan_start 时项目行条体被拉移，
+    # 违背设计 §3.3「对既有行渲染逐字不变」；评审 round1 🔴#1 修复）；additive 同上先例
+    unscheduled: bool | None = None
 
 
 class GanttLink(BaseModel):

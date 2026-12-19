@@ -121,6 +121,35 @@
   background-color: var(--gantt-project-row);
   border-color: var(--gantt-project-row);
 }
+
+/* 动态信息行 — 隐形甘特条：模板面不渲染条体，行仅作刻度块纵向定位锚
+   （设计 §3.2；刻度块由 dynamicDots.ts 自绘 append 进行节点） */
+.gantt_task_line.gantt-task-dynamic {
+  display: none;
+}
+
+/* 动态刻度块 — 决策库已确认日（批 甘特动态行交互优化 T1/T2）：
+   锚定动态行节点随行纵向滚动、随时间轴横向滚动；点击弹当日摘要弹窗。
+   配色 = --gantt-dyn 族半透明青面 + 半透明描边：全部常规甘特条 token 均为实色/实色渐变，
+   透明度形制构成辨识度差异；「红 = 今天」语义由 --gantt-today 族独占（本块零触碰红族）。
+   防误触：命中体 = 视觉体本身（无隐形扩区）；hover 仅描边提实色，零外扩不侵入块缝 */
+.pm-dynamic-dot {
+  position: absolute;
+  top: 50%;
+  width: 20px; /* 基准宽：JS 按邻块中心距双向包络逐块内联覆写（w = max(4, min(20, 邻距 − 4))） */
+  box-sizing: border-box; /* 1px 描边计入块宽，缝算术 = 中心距 − w 精确成立（供应商 CSS .gantt_container * 已全局保证，显式化防其升级漂移） */
+  height: 26px;
+  border-radius: 3px;
+  transform: translate(-50%, -50%);
+  background: var(--gantt-dyn-bg);
+  border: 1px solid var(--gantt-dyn-border);
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 5;
+}
+.pm-dynamic-dot:hover {
+  border-color: var(--gantt-dyn);
+}
 /* 汇总条进度填充专属 token（覆盖 dhtmlx 皮肤默认 15% 黑叠影——深色档该叠影方向反了，
    填充比本体更暗而隐形；token 双档：浅色=加深方向（浅色视觉零变化），深色=提亮方向） */
 .gantt_task_line.gantt_project .gantt_task_progress {

@@ -3,7 +3,7 @@ import prefersReducedMotion from '../hooks/prefersReducedMotion'
 import { useParams, useNavigate } from 'react-router-dom'
 import { Card, Descriptions, Tag, Button, Space, Segmented, Spin, message, Switch, Result, Modal, Timeline, Empty } from 'antd'
 import { ArrowLeftOutlined, PlusOutlined, StarFilled, StarOutlined, EditOutlined, HistoryOutlined, LineChartOutlined } from '@ant-design/icons'
-import { getProject, setFavorite, getCriticalPath, getProjectHealth } from '../api/projects'
+import { getProject, setFavorite, getCriticalPath, getProjectHealth, getProjectDynamics } from '../api/projects'
 import { getMe } from '../api/auth'
 import { listDataChangeEvents } from '../api/audit'
 import type { DataChangeEvent } from '../api/audit'
@@ -86,6 +86,8 @@ export default function ProjectDetailPage() {
   const [editOpen, setEditOpen] = useState(false)
   // 健康度（8-2）：列表随行字段不进详情接口（ProjectDetail 不含 health），单独拉取；搁置 409 → null 显示「—」
   const [health, setHealth] = useState<HealthStatus | null>(null)
+  // 最新动态（决策库已确认面，US1）：独立拉取不阻塞主加载；空串 = 无已确认数据不渲染（R3 零痕迹）
+  const [latestDynamic, setLatestDynamic] = useState<string>('')
   // 变更时间线（P1）：弹窗显示，固定 7 天滚动窗口，数据永久留存后台
   const [events, setEvents] = useState<DataChangeEvent[]>([])
   const [timelineOpen, setTimelineOpen] = useState(false)
@@ -114,6 +116,8 @@ export default function ProjectDetailPage() {
     // 健康度失败不阻塞页面（据置 409 / 专项 403 → 隐藏区块）；放 try 外——评审 #80：
     // 原在 try 内，若 fetch 异常会误报主加载错误；失败仅隐藏区块（catch 置 null）
     getProjectHealth(projectId).then(setHealth).catch(() => setHealth(null))
+    // 最新动态同模式（AC3）：接口失败/专项 403 → 置空不渲染，不阻塞主内容；无已确认数据后端回空形状同样不渲染
+    getProjectDynamics(projectId).then((d) => setLatestDynamic(d.latest_dynamic || '')).catch(() => setLatestDynamic(''))
     // 变更时间线同样不阻塞主加载（接口失败仅隐藏区块）
     listDataChangeEvents({ project_id: projectId, days: 7, limit: eventLimit }).then(setEvents).catch(() => setEvents([]))
   }, [projectId, eventLimit])
@@ -270,6 +274,25 @@ export default function ProjectDetailPage() {
             }}
           >
             <HealthFactList health={health} />
+          </div>
+        )}
+
+        {/* 最新动态（决策库已确认面，US1/AC1）：健康度同层紧随其后，面材同 token；
+            latest_dynamic 非空才渲染（AC2 无数据不出现；AC3 失败已 catch 置空） */}
+        {latestDynamic && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: '8px 12px',
+              borderRadius: 6,
+              background: 'var(--glass-bg-subtle)',
+              display: 'flex',
+              gap: 10,
+              alignItems: 'baseline',
+            }}
+          >
+            <span style={{ fontWeight: 600, whiteSpace: 'nowrap', fontSize: 12.5 }}>最新动态</span>
+            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{latestDynamic}</span>
           </div>
         )}
       </Card>

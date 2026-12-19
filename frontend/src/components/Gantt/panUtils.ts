@@ -41,7 +41,7 @@ export function setupPan(gantt: any, container: HTMLElement) {
     // 点到甘特条、连线、resize 手柄、今天标记等可交互元素时不启动平移
     if (
       target.closest(
-        '.gantt_task_line, .gantt_task_link, .gantt_link_arrow_right, .gantt_link_arrow_left, .gantt_task_progress_drag, .pm-today-marker'
+        '.gantt_task_line, .gantt_task_link, .gantt_link_arrow_right, .gantt_link_arrow_left, .gantt_task_progress_drag, .pm-today-marker, .pm-dynamic-dot'
       )
     ) {
       return
