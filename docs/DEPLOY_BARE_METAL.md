@@ -281,12 +281,12 @@ scp -r frontend\dist root@10.53.9.38:/tmp/pm-dist
 bash /opt/pm-platform/deploy/update.sh
 ```
 
-输出应为：
+输出应为（[1/4] 备份目标 = 本次确切 tar.gz 备份名；[4/4] 门过 = 探活通过且 /health 响应体 `status=ok`）：
 ```
-[1/4] 已备份当前版本 → /opt/backup / /var/www/pm-platform.bak
+[1/4] 已备份当前版本 → /opt/backup/code-prev-<时间戳>.tar.gz / /var/www/pm-platform.bak
 [2/4] 后端代码已更新
 [3/4] 前端已更新
-[4/4] 后端健康 ✅
+[4/4] 后端健康 ✅（第 N 次探测通过）
 ```
 
 ### 4.3 数据库迁移（仅当发布说明标注"需迁移"时）
@@ -312,6 +312,7 @@ curl -s http://127.0.0.1:8000/health
 | 更新会丢数据吗？ | **不会**。数据库在 docker `pg_data` 卷里，更新只覆盖 `/opt/pm-platform` 代码目录和 `/var/www/pm-platform` 前端目录 |
 | .env 配置会丢吗？ | 不会。`.env` 不在 zip 里（.gitignore 排除），unzip 不碰它 |
 | venv 依赖会丢吗？ | 不会。`venv/` 不在 zip 里；仅当 `requirements.txt` 变更时才需手动 `pip install -r requirements.txt` |
+| 旧版残留会积累吗？ | 不会。解压为**清单收敛**语义：更新前按上轮清单（`deploy/` 子目录下 `.update-manifest.txt`，脚本私有、运行时生成、不入仓）逐条删除旧版残留文件，再解压新包并重写清单。清单 = zip 条目 = git 追踪面：`.env` 不在 zip 里（.gitignore 排除）、`venv/` 与 `logs` 非追踪面，三者永不进清单、全程零触碰；删除仅按文件条目逐条 `rm -f`、绝不递归。首轮更新无清单，退化为覆盖行为、下轮起生效 |
 | 建议的定期备份 | 自动备份体系已建成（每日 02:30 cron + 周备含 `.env` 副本 + 异机副本 + 恢复脚本）——备份/恢复操作一律见 `docs/OPS_BACKUP.md`（备份操作事实源） |
 
 ---
@@ -320,11 +321,11 @@ curl -s http://127.0.0.1:8000/health
 
 | 场景 | 操作 |
 |------|------|
-| 后端有问题 | `unzip -o /opt/backup/code-prev-*.zip -d /opt/pm-platform && sudo systemctl restart pm-backend` |
-| 前端有问题 | `sudo cp -r /var/www/pm-platform.bak/* /var/www/pm-platform/` |
+| 后端有问题 | `tar -xzf $(ls -t /opt/backup/code-prev-*.tar.gz | head -1) -C /opt && sudo systemctl restart pm-backend`（`ls -t` 取最新一份；归档含 `pm-platform/` 前缀，解包到 `/opt` 原地还原 `/opt/pm-platform` 树） |
+| 前端有问题 | `sudo rm -rf /var/www/pm-platform && sudo cp -r /var/www/pm-platform.bak /var/www/pm-platform`（`.bak` 整体替换站点目录） |
 | 整体退回 Docker 方案 | `systemctl stop pm-backend nginx` → `docker compose start backend nginx`（旧容器/旧镜像还在） |
 
-> `update.sh` 每次更新前自动生成备份（`/opt/backup/code-prev-<时间>.zip` + `/var/www/pm-platform.bak`），回滚无需任何准备。
+> `update.sh` 每次更新前自动生成备份（`/opt/backup/code-prev-<时间>.tar.gz` + `/var/www/pm-platform.bak`）；备份 = **上轮更新前的在用代码打包**（被替换前的现场，非本次上传的新包），回滚无需任何准备。
 
 数据始终在 pg_data 卷，任何回滚不涉及数据。
 
