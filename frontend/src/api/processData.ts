@@ -36,6 +36,51 @@ export async function createTopicMaster(payload: TopicMasterCreate): Promise<Top
   return data
 }
 
+/** 专题清单批量导入结果（批 专题清单导入导出 · 设计档 §2.1） */
+export interface TopicImportRowSkip {
+  row: number
+  code: string
+}
+
+export interface TopicImportRowFail {
+  row: number
+  reason: string
+}
+
+export interface TopicImportResult {
+  ok: boolean
+  total: number
+  created: number
+  skipped: number
+  failed: number
+  skipped_rows: TopicImportRowSkip[]
+  failed_rows: TopicImportRowFail[]
+}
+
+/** 专题清单导出（设计档 §3.2）：Blob → ObjectURL 落盘下载；失败（403/500）由拦截器 Blob 体
+ *  分支产出可读 Error，本 helper 消费 err.message，不自行解析 blob 文本。 */
+export async function downloadTopicsCsv(): Promise<void> {
+  const resp = await client.get('/process-data/export/topics', { responseType: 'blob' })
+  const url = URL.createObjectURL(resp.data as Blob)
+  const a = document.createElement('a')
+  const d = new Date()
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  a.href = url
+  a.download = `专题清单-${today}.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+/** 专题清单批量导入（设计档 §3.3）：FormData 直传——multipart 边界交浏览器，不手工设 Content-Type */
+export async function importTopicsCsv(file: File): Promise<TopicImportResult> {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await client.post<TopicImportResult>('/process-data/topics/master/import', form)
+  return data
+}
+
 /** 交付时间线（项目/专题同构；message_ids 按 timeline_day 分组 = 日级决策展开依据） */
 export interface DeliveryTimeline {
   timeline_day: string

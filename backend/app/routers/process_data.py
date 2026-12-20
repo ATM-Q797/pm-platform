@@ -4,6 +4,7 @@
 - GET  /api/process-data/export/topics    专题清单.csv（协议 §三 7 列，topic_master 全行）
 - GET  /api/process-data/topics/master    专题主数据列表（P3）
 - POST /api/process-data/topics/master    专题录入（topic_code 重复 → 409，对齐 E2002 语义）
+- POST /api/process-data/topics/master/import  专题清单批量导入（批 专题清单导入导出-2026-12-20：重复码跳过、坏文件整体拒绝）
 - 卡行集组装单源 = app/services/project_dynamics.py（批 决策库数据入项目视图-2026-12-18 T1）——
   archive/projects/topics 三端点薄壳调用，响应逐字段零变化（既有 pytest 面钉）。
 
@@ -21,8 +22,9 @@ from datetime import date, datetime
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -43,7 +45,10 @@ from app.models import (
     TopicMaster,
     User,
 )
-from app.schemas.process_data import DecisionCreate, TopicMasterCreate, TopicMasterOut
+from app.schemas.process_data import (
+    DecisionCreate, TopicImportResult, TopicImportRowFail, TopicImportRowSkip,
+    TopicMasterCreate, TopicMasterOut,
+)
 from app.schemas.sync_endpoint import SyncSendAccepted, SyncSendRequest
 from app.services import delivery_current
 from app.services.project_dynamics import (
@@ -218,6 +223,97 @@ def create_topic_master(
         raise HTTPException(status_code=409, detail=f"专题码重复：{code}（一个码一个语义，请换码或编辑既有专题）") from exc
     db.refresh(row)
     return row
+
+
+@router.post("/topics/master/import", response_model=TopicImportResult)
+async def import_topics_master(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """专题清单批量导入（批 专题清单导入导出 · 设计档 §2）：7 列 CSV 逐行走既有校验域。
+
+    冲突策略唯一 = 重复码跳过（R3——端点不收策略参数，弹窗明示）；坏文件（空/表头不符/
+    非 UTF-8/非法 CSV）整体拒绝 400 零半批（R4）；行级失败只败该行（物理行号+原因上浮），
+    合法行单次 commit（R5）；仅 admin（R6）。row = CSV 物理行号（csv.reader line_num，
+    表头为第 1 行——引号内含换行的单元格行号仍指用户看到的物理行）。
+    """
+    raw = await file.read()
+    try:
+        text = raw.decode("utf-8-sig")  # 剥 BOM——平台导出文件带 BOM，回导必须剥（设计档 §2.2 步1）
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="文件不是 UTF-8 编码")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="文件为空")
+    reader = csv.reader(io.StringIO(text))  # RFC 4180 转义还原——与导出 csv.writer 同尺反向（步2）
+    try:
+        header = next(reader, None)
+        records = [(rec, reader.line_num) for rec in reader]
+    except csv.Error:
+        raise HTTPException(status_code=400, detail="文件不是合法 CSV")
+    if header is None:
+        raise HTTPException(status_code=400, detail="文件为空")
+    actual = [c.strip() for c in header]  # 表头去空白后逐列全等——列名与列序都要等（步3，R4）
+    if actual != HEAD_TOPICS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"表头不符：期望「{','.join(HEAD_TOPICS)}」，实际「{','.join(actual)}」")
+    db_codes = set(db.scalars(select(TopicMaster.topic_code)))
+    skipped_rows: list[TopicImportRowSkip] = []
+    failed_rows: list[TopicImportRowFail] = []
+    pending: list[TopicMasterCreate] = []
+    seen: set[str] = set()  # 文件内互重只记合法待写行（见下行注释）
+    total = 0  # 数据行数 = 非空行数——三分项和恒 = total（尾空行不计）
+    for rec, lineno in records:
+        if not rec:
+            continue  # 空行（文件尾手留空行等）不是数据行——跳过，不计 total、不报「0 列」费解失败
+        total += 1
+        if len(rec) != 7:
+            failed_rows.append(TopicImportRowFail(row=lineno, reason=f"列数不足/超出（{len(rec)} 列）"))
+            continue
+        enabled_cell = rec[6].strip()
+        if enabled_cell not in ("是", "否"):  # 严格枚举——空值/异值行失败，不默认（业务门）
+            failed_rows.append(TopicImportRowFail(row=lineno, reason="是否启用必须为「是」或「否」"))
+            continue
+        try:
+            payload = TopicMasterCreate(
+                topic_code=rec[0], display_name=rec[1], criteria_desc=rec[2],
+                keywords=rec[3], exclude_words=rec[4], senders=rec[5],
+                enabled=(enabled_cell == "是"),
+            )
+        except ValidationError as exc:
+            err0 = exc.errors()[0]
+            ctx_err = (err0.get("ctx") or {}).get("error")
+            reason = str(ctx_err) if ctx_err is not None else str(err0.get("msg") or exc)
+            failed_rows.append(TopicImportRowFail(row=lineno, reason=reason))  # validator 原文上浮
+            continue
+        # 查重预筛（步5，R3）：文件内互重只对「合法待写行」计——首现行校验失败的码不落库，
+        # 次现合法行照常建（对库中不存在的码谎报「跳过」才是不诚实）。
+        if payload.topic_code in seen or payload.topic_code in db_codes:
+            skipped_rows.append(TopicImportRowSkip(row=lineno, code=payload.topic_code))
+            continue
+        seen.add(payload.topic_code)
+        pending.append(payload)
+    for payload in pending:  # 幂等写入（步6，R5）：合法行集单次 commit
+        db.add(TopicMaster(
+            topic_code=payload.topic_code,
+            display_name=payload.display_name.strip(),
+            criteria_desc=payload.criteria_desc.strip(),
+            keywords=payload.keywords.strip(),
+            exclude_words=payload.exclude_words.strip(),
+            senders=payload.senders.strip(),
+            enabled=payload.enabled,
+            created_by=user.id,
+        ))
+    try:
+        db.commit()
+    except IntegrityError as exc:  # 查重与插入非原子的并发窗口兜底（同 create_topic_master 手法）
+        db.rollback()
+        raise HTTPException(status_code=400, detail="导入瞬间出现并发写入，请重试") from exc
+    return TopicImportResult(
+        total=total, created=len(pending), skipped=len(skipped_rows), failed=len(failed_rows),
+        skipped_rows=skipped_rows, failed_rows=failed_rows,
+    )
 
 
 @router.post("/sync-send", response_model=SyncSendAccepted)

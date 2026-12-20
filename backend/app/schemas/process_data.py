@@ -68,3 +68,26 @@ class TopicMasterCreate(BaseModel):
         if not v:
             raise ValueError("判据描述不能为空——它是 LLM 判定的锚文本")
         return v
+
+
+class TopicImportRowSkip(BaseModel):
+    """导入跳过行（重复码——一个码一个语义，既有行零触碰；批 专题清单导入导出）。"""
+    row: int
+    code: str
+
+
+class TopicImportRowFail(BaseModel):
+    """导入失败行（行级校验不过——CSV 物理行号 + 校验原因上浮）。"""
+    row: int
+    reason: str
+
+
+class TopicImportResult(BaseModel):
+    """专题清单批量导入结果。ok 恒 true——整体拒绝一律走 400（设计档 §2.1）。"""
+    ok: bool = True
+    total: int
+    created: int
+    skipped: int
+    failed: int
+    skipped_rows: list[TopicImportRowSkip] = []
+    failed_rows: list[TopicImportRowFail] = []
