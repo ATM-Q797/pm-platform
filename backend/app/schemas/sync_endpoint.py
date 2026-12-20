@@ -89,13 +89,33 @@ class SyncSendRequest(BaseModel):
     dry_run: bool = False
 
 
-class SyncSendResult(BaseModel):
-    """发包结果：一段回执原样透传（协议 §四 形状由本机 apply_pack 产出）。"""
+class SyncSendAccepted(BaseModel):
+    """受理契约（批 #87 §3.4 · R9 无过渡期）：sync_send 受理段返回——链上不再有覆盖运算
+    时长的等待窗。ok=True 且 status=accepted → 前端进入轮询循环（syncJobStatus，3s 间隔）；
+    status=done（幂等回放 accept_no_job / 旧机快响已内联收尾）与 status=failed（受理超时/
+    拒收/闸败即终态形）→ 轮询端点同样呈现同一终态（前端单一代码路径）。"""
     ok: bool
     batch_id: str = ""
     endpoint: str = ""
+    status: str = "accepted"        # accepted | failed | done | dry_run | pulling
     dry_run: bool = False
     receipt: dict = {}
     error: str | None = None
-    delivery: dict | None = None        # P4 接入：S4 交付数据落表摘要
-    delivery_error: str | None = None   # P4 接入：交付拉取/落表失败的可读原因
+    delivery: dict | None = None        # 受理即终态形携内联收尾摘要（完成态与现行等价，§3.4）
+    delivery_error: str | None = None   # 旧机快响内联收尾失败的可重拉面
+
+
+class SyncJobStatusOut(BaseModel):
+    """轮询回执形（批 #87 §3.3/§3.4）：GET /sync-jobs/{batch_id} 与 /sync-jobs/active。
+    每态带 elapsed 秒数与 batch_id；label = 七态进度标签句（前端直接呈现）。"""
+    batch_id: str = ""
+    status: str = ""                # sending | accepted | pulling | done | failed
+    phase: str = ""                 # accepted 子态：queued | running（空 = 尚未分类到子态）
+    label: str = ""                 # 七态进度标签句
+    elapsed: int = 0                # 作业龄秒数（判 created_at）
+    receipt: dict = {}              # 本机一段回执原文（完成态回执计数源）
+    compute_reads: dict = {}        # done 态本机运算读数（reads + source_fingerprint）
+    delivery: dict | None = None    # 落表摘要/跳过态（与现行 SyncSendResult.delivery 同构）
+    delivery_error: str | None = None   # pulling 态可重拉面
+    error: str | None = None        # failed 可读原因（含重试指引）
+    finalized_at: datetime | None = None

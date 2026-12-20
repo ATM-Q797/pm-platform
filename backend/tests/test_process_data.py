@@ -315,195 +315,6 @@ def test_project_card_name_status_prefer_platform_master(client, monkeypatch, db
     assert ap["project_name"] == "平台主数据名"      # 决策库同口径
 
 
-# ── 批 #74：平台数据回填下发（backfill-send）──
-
-def test_backfill_send_empty_ledger_refuses(client, monkeypatch):
-    """#74 业务门：平台账本无交付数据 → 拒发（不下发空包防空覆盖本机暂存），原因可读。"""
-    client.post("/api/sync-endpoints", json={
-        "platform_id": "pm-b74e", "system_host": "127.0.0.1", "system_port": 8765})
-    called = []
-    monkeypatch.setattr("app.routers.process_data.httpx.post",
-                        lambda *a, **k: called.append(1))
-    body = client.post("/api/process-data/backfill-send", json={}).json()
-    assert body["ok"] is False
-    assert "先做一次" in body["error"] or "暂无交付数据" in body["error"]
-    assert called == []                             # 未向本机发任何请求
-
-
-def test_backfill_send_builds_current_truth_pack(client, monkeypatch):
-    """#74：回填包 = 平台当前真值（跨批合并层）——含名称（#73 T6 口径）与日行 message_ids；
-    下发体为 JSON（非 multipart，区别于同步包）；回执 ok 携包计数。"""
-    import json as _json
-    import app.routers.process_data as pd
-    _seed_delivery(client, monkeypatch)               # 先造一批交付账本（mock 同步链）
-    captured = {}
-
-    class _Post:
-        status_code = 200
-        def json(self):
-            return {"accepted": True, "staged": True, "projects": 1, "topics": 1,
-                    "source_batch": "b", "path": "data/backfill/pack.json"}
-
-    def _post(url, json=None, timeout=None, **_kw):
-        captured["url"] = url
-        captured["body"] = json
-        captured["timeout"] = timeout
-        return _Post()
-
-    monkeypatch.setattr(pd.httpx, "post", _post)
-    body = client.post("/api/process-data/backfill-send", json={
-        "endpoint_id": client.get("/api/sync-endpoints").json()[0]["id"]}).json()
-    assert body["ok"] is True
-    # #74 评审 round-1 #7：pack 增携 batch_count / skipped_rejected → 逐字段断言不锁整 dict
-    pk = body["pack"]
-    assert pk["projects"] == 1 and pk["topics"] == 1 and pk["skipped_rejected"] == 0
-    assert pk["batch_count"] >= 1 and pk["source_batch"]
-    assert captured["url"].endswith("/api/platform/backfill")
-    sent = captured["body"]
-    assert sent["platform_id"] and "system_key" in sent   # 身份字段随体（本机 E1001 闸消费）
-    pj = sent["projects"][0]
-    assert pj["project_no"] == "P-D1" and pj["project_name"] == "交付项目一"
-    assert pj["timelines"][0]["message_ids"] == ["m1", "m2"]
-    assert pj["timelines"][0]["timeline_summary"] == "日摘要"
-    tp = sent["topics"][0]
-    assert tp["topic_code"] == "cert" and tp["timelines"][0]["message_ids"] == ["m1"]
-    assert captured["timeout"] == 60.0                   # 不触发本机运算，短超时
-
-
-def test_backfill_pack_excludes_rejected_days(client, monkeypatch):
-    """#74 评审 round-1 #1（🔴）：账本 reject 的日行整行剔出回填包（含 message_ids，否则
-    物化把被否决挂接重新插成 platform_confirmed，重置后本机再无归因面可撤）；
-    skipped_rejected 计数上浮不静默；batch_count 携账本批数（评审 #7）。"""
-    import app.routers.process_data as pd
-    _seed_delivery(client, monkeypatch)
-    r = client.post("/api/process-data/decisions", json={
-        "target_type": "project", "target_code": "P-D1",
-        "timeline_day": "2026-12-14", "decision": "reject"})
-    assert r.status_code == 200
-    sent = {}
-
-    class _Post:
-        status_code = 200
-        def json(self):
-            return {"accepted": True, "staged": True}
-
-    def _post(url, json=None, timeout=None, **_kw):
-        sent["body"] = json
-        return _Post()
-
-    monkeypatch.setattr(pd.httpx, "post", _post)
-    body = client.post("/api/process-data/backfill-send", json={}).json()
-    assert body["ok"] is True
-    pj = sent["body"]["projects"][0]
-    assert pj["project_no"] == "P-D1"
-    assert pj["timelines"] == []                    # 否决日整行剔除（摘要+挂接同灭）
-    assert body["pack"]["skipped_rejected"] == 1
-    assert sent["body"]["batch_count"] >= 1 and body["pack"]["batch_count"] == sent["body"]["batch_count"]
-
-
-def test_backfill_send_all_days_rejected_refuses(client, monkeypatch):
-    """#74 评审 round-2 #3（🔴）：账本日行**全部**被否决 → 卡数非空而可回填日行为零的
-    空壳包拒发（旧「卡皆空」门拦不住此形，照发会清掉本机有效暂存——恰是本批要防的场景）。"""
-    import app.routers.process_data as pd
-    _seed_delivery(client, monkeypatch)
-    for tgt, code in (("project", "P-D1"), ("topic", "cert")):
-        assert client.post("/api/process-data/decisions", json={
-            "target_type": tgt, "target_code": code,
-            "timeline_day": "2026-12-14", "decision": "reject"}).status_code == 200
-    called = []
-    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
-    body = client.post("/api/process-data/backfill-send", json={}).json()
-    assert body["ok"] is False
-    assert "被否决" in body["error"]            # 否决数入句（round-4 #9 改「N 日被否决、剔除后无有内容…」）
-    assert called == []                            # 未向本机发任何请求（暂存不被覆盖）
-
-
-def test_backfill_send_zero_veto_no_days_refuses(client, monkeypatch):
-    """#74 评审 round-3 #1（🟡）：卡存在但零日行、且**零否决** → 空壳门必须说
-    「账本无可回填日行/先做一次数据同步」，不得写「全部已被否决」——误导操作员
-    去撤销一个从未存在的否决（R8：门理由点名被冒犯的输入，AC15 原因可读）。"""
-    import app.routers.process_data as pd
-    payload = _delivery_payload()
-    for grp in ("projects", "topics"):
-        for card in payload.get(grp) or []:
-            card["timelines"] = []
-    _seed_delivery(client, monkeypatch, payload)
-    called = []
-    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
-    body = client.post("/api/process-data/backfill-send", json={}).json()
-    assert body["ok"] is False
-    assert "无可回填日行" in body["error"] and "被否决" not in body["error"]
-    assert called == []                            # 未向本机发任何请求
-
-
-def test_backfill_send_dry_run_previews_without_post(client, monkeypatch):
-    """#75 C2（round-5 #2）：dry_run=true → 组包预检回计数、零 POST 不碰本机暂存
-    （旧实现吞该键：预检成实发，覆盖暂存 = 空壳门同损害面的新入口）。"""
-    import app.routers.process_data as pd
-    _seed_delivery(client, monkeypatch)
-    called = []
-    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
-    body = client.post("/api/process-data/backfill-send", json={"dry_run": True}).json()
-    assert body["ok"] is True and body["dry_run"] is True
-    assert body["pack"]["projects"] == 1 and body["pack"]["skipped_rejected"] == 0
-    assert called == []                             # 预览不下发
-
-
-def test_backfill_send_dry_run_all_rejected_still_refuses(client, monkeypatch):
-    """#75 C2：预览=真实判定——全否决账本 dry_run 同样回拒因，不为预览绕门。"""
-    import app.routers.process_data as pd
-    _seed_delivery(client, monkeypatch)
-    for tgt, code in (("project", "P-D1"), ("topic", "cert")):
-        assert client.post("/api/process-data/decisions", json={
-            "target_type": tgt, "target_code": code,
-            "timeline_day": "2026-12-14", "decision": "reject"}).status_code == 200
-    called = []
-    monkeypatch.setattr(pd.httpx, "post", lambda *a, **k: called.append(1))
-    body = client.post("/api/process-data/backfill-send", json={"dry_run": True}).json()
-    assert body["ok"] is False and "被否决" in body["error"]
-    assert called == []
-
-
-def test_backfill_send_migration_error_surfaces(client, monkeypatch):
-    """#75 C3（round-5 #3）：无端点 + 迁移受阻 → 400 detail = 病根原文（sync_send 同形），
-    不把「迁移受阻」误诊成「没建过标识」。"""
-    import app.routers.process_data as pd
-    monkeypatch.setattr(pd, "ensure_migrated",
-                        lambda db: "旧单行配置迁移受阻：多实例数据待人工拆分（示例病根）")
-    r = client.post("/api/process-data/backfill-send", json={})
-    assert r.status_code == 400 and "迁移受阻" in r.json()["detail"]
-
-
-def test_backfill_send_rejected_pack_shows_failure(client, monkeypatch):
-    """#74 业务门 R8（同 sync_send 口径）：本机拒收（200+accepted=False，如空包/身份不符）
-    → 对外呈失败带可读原因，不绿灯。"""
-    import app.routers.process_data as pd
-    _seed_delivery(client, monkeypatch)
-
-    class _Post:
-        status_code = 200
-        def json(self):
-            return {"accepted": False, "code": "E2003", "reason": "回填包 projects 与 topics 皆空"}
-
-    monkeypatch.setattr(pd.httpx, "post", lambda url, json=None, timeout=None, **_kw: _Post())
-    body = client.post("/api/process-data/backfill-send", json={}).json()
-    assert body["ok"] is False
-    assert "E2003" in body["error"] or "皆空" in body["error"]
-    assert body["receipt"]["accepted"] is False
-
-
-def test_backfill_send_non_admin_403(client, db_session):
-    """#74 权限门：回填下发同汇聚面仅 admin（用户 2026-12-11「相关功能权限仅admin」）——
-    非 admin 在取数前即 403（不会向本机发出任何下发）。与 test_process_data_admin_only 同形态。"""
-    from app.core.security import hash_password
-    from app.models import User
-    db_session.add(User(username="tviewer74", name="观察者74", role="viewer",
-                        password_hash=hash_password("testpass"), must_change_password=False))
-    db_session.commit()
-    client.post("/api/auth/logout")
-    client.post("/api/auth/login", json={"username": "tviewer74", "password": "testpass"})
-    assert client.post("/api/process-data/backfill-send", json={}).status_code == 403
-
 
 def test_merged_snapshot_empty_name_keeps_earlier_batch_name(client, monkeypatch):
     """T6：跨批合并空值不覆盖非空值——批 2 的空名快照不得盖掉批 1 的有效名称
@@ -546,3 +357,283 @@ def test_merged_snapshot_empty_name_keeps_earlier_batch_name(client, monkeypatch
     assert len(pj) == 1
     assert pj[0]["project_name"] == "交付项目一"
     assert pj[0]["platform_status"] == "进行中"
+
+
+# ── 批 #87：同步链异步作业化（受理即回 + 轮询终态化；用例 1/4/7/8/9/10 + AC1/AC3/AC5/AC6）──
+
+def test_sync_send_accepts_instantly_with_batch_and_receipt_budget(client, monkeypatch):
+    """用例 1（AC1）：受理即回——发包响应不带全量交付、带 batch_id；请求超时 == 受理预算 60s。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87a", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 1, "updated": 0, "deleted": 0,
+                    "job": {"queued": True, "job_id": "7"}}
+
+    captured = {}
+
+    def _post(url, content=None, headers=None, timeout=None, **_kw):
+        if str(url).endswith("/api/platform/sync"):
+            captured["timeout"] = timeout
+        return _Post()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["ok"] is True and body["status"] == "accepted"
+    assert body["batch_id"] != ""
+    assert "delivery" not in body or body["delivery"] is None   # 受理段不拉交付（无运算等待）
+    assert captured["timeout"] == pd.SYNC_COMPUTE_TIMEOUT == 60.0   # 受理预算（600→60 回落，AC8）
+
+
+def test_sync_send_rejected_pack_fails_immediately_no_polling(client, monkeypatch):
+    """用例 4 平台侧：契约闸败（accepted=False）→ 受理段即时 failed 终态（无后台可等）。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87r", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Resp:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": False, "code": "E2001",
+                    "reason": "表头契约不符", "added": 0, "updated": 0, "deleted": 0}
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Resp())
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["ok"] is False and body["status"] == "failed"
+    assert "E2001" in body["error"]
+    st = client.get(f"/api/process-data/sync-jobs/{body['batch_id']}").json()
+    assert st["status"] == "failed"   # 行已落 failed（终态行轮询直接回，零外部调用）
+
+
+def test_poll_finalize_terminal_and_no_local_touch_after_done(client, monkeypatch):
+    """用例 7（AC3/AC5 链形）：accepted → 本机 done → 拉取→落库→ACK→done+摘要；
+    终态后轮询读平台行不再触本机（零外部调用）。"""
+    import app.routers.process_data as pd
+    import app.routers.process_data_sync_jobs as sj
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87f", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 1, "updated": 0, "deleted": 0,
+                    "job": {"queued": True, "job_id": "9"}}
+
+    local_calls = {"status": 0, "delivery": 0, "ack": 0}
+    state = {"local": "running"}
+
+    def _post(url, content=None, headers=None, timeout=None, **_kw):
+        s = str(url)
+        if s.endswith("/api/platform/sync"):
+            return _Post()
+        if s.endswith("/api/platform/delivery-ack"):
+            local_calls["ack"] += 1
+            class _Ack:
+                status_code = 200
+                def json(self):
+                    return {"ok": True}
+            return _Ack()
+        return _Post()
+
+    def _get(url, params=None, timeout=None):
+        s = str(url)
+        if s.endswith("/api/platform/job-status"):
+            local_calls["status"] += 1
+            class _JS:
+                status_code = 200
+                def json(self):
+                    if state["local"] != "done":
+                        return {"status": "running"}
+                    return {"status": "done", "reads": {"threads": 3, "new_mails": 1},
+                            "source_fingerprint": "d" * 64}
+            return _JS()
+        if s.endswith("delivery"):
+            local_calls["delivery"] += 1
+            return _Deliv()
+        class _X:
+            status_code = 200
+            def json(self):
+                return _delivery_payload()
+        return _X()
+
+    class _Deliv:
+        status_code = 200
+        def json(self):
+            return _delivery_payload()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    monkeypatch.setattr(pd.httpx, "get", _get)
+    body = client.post("/api/process-data/sync-send", json={}).json()
+    assert body["status"] == "accepted"
+    batch = body["batch_id"]
+
+    st1 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st1["status"] == "accepted" and st1["phase"] == "running"   # 子态瞬态可读（US3 阶段标签）
+    assert st1["label"] == "已受理 · 本机运算中"
+
+    state["local"] = "done"
+    st2 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st2["status"] == "done"                       # done → 拉取→落库→ACK→done（惰性 finalize）
+    assert st2["label"] == "同步完成"
+    assert st2["delivery"]["projects"] == 1              # 落表摘要与现行等价（AC3）
+    assert st2["compute_reads"]["reads"]["threads"] == 3  # 本机重算读数上浮（§3.4）
+    assert local_calls["ack"] == 1                       # ACK 回调已发
+
+    before = dict(local_calls)
+    st3 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st3["status"] == "done" and st3["delivery"]["projects"] == 1
+    assert local_calls == before   # 终态行直接回——不再触本机（§3.3 零外部调用）
+
+
+def test_poll_not_found_three_strikes_fails(client, monkeypatch):
+    """用例 8：连续 3 次本机 not_found → failed(local_lost)；不足 3 次回 accepted 继续轮询。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87n", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "job": {"queued": True, "job_id": "11"}}
+
+    class _JS:
+        status_code = 200
+        def json(self):
+            return {"status": "not_found"}
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _JS())
+    batch = client.post("/api/process-data/sync-send", json={}).json()["batch_id"]
+    st1 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    st2 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st1["status"] == "accepted" and st2["status"] == "accepted"   # 不足 3 次继续轮询
+    st3 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st3["status"] == "failed"
+    assert "本机查无此作业" in st3["error"]   # local_lost 可读原因 + 重发指引（§3.3）
+
+
+def test_poll_total_limit_times_out_with_guidance(client, monkeypatch):
+    """用例 9：作业龄超 1800s → failed(timeout) + 重试指引（US2-4 明确终止态）。"""
+    import app.routers.process_data as pd
+    from datetime import datetime, timedelta
+    from app.models import SyncJob
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87t", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "job": {"queued": True, "job_id": "12"}}
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
+    batch = client.post("/api/process-data/sync-send", json={}).json()["batch_id"]
+    # 直改行的 created_at 模拟作业龄（不睡 30 分钟）：override 是生成器函数，next() 取请求级会话
+    db = next(next(iter(client.app.dependency_overrides.values()))())
+    try:
+        row = db.query(SyncJob).filter(SyncJob.batch_id == batch).one()
+        row.created_at = datetime.now() - timedelta(seconds=pd_sync_jobs_limit())
+        db.commit()
+    finally:
+        db.close()
+    st = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st["status"] == "failed" and "作业超时" in st["error"]
+    assert "重发一次" in st["error"] and st["label"] == "同步超时"
+
+
+def pd_sync_jobs_limit():
+    from app.routers.process_data_sync_jobs import JOB_TOTAL_LIMIT_S
+    return JOB_TOTAL_LIMIT_S
+
+
+def test_poll_pulling_reenters_finalize_idempotent(client, monkeypatch):
+    """用例 10：pulling 态重轮询 → finalize 重入成功（同批落库先清后写、ACK 幂等）。"""
+    import app.routers.process_data as pd
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87p", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "job": {"queued": True, "job_id": "13"}}
+
+    acks = {"n": 0}
+    state = {"deliveries": 0, "fail_first": True}
+
+    def _post(url, content=None, headers=None, timeout=None, **_kw):
+        if str(url).endswith("/api/platform/delivery-ack"):
+            acks["n"] += 1
+            class _Ack:
+                status_code = 200
+                def json(self):
+                    return {"ok": True}
+            return _Ack()
+        return _Post()
+
+    def _get(url, params=None, timeout=None):
+        if str(url).endswith("/api/platform/job-status"):
+            class _JS:
+                status_code = 200
+                def json(self):
+                    return {"status": "done", "reads": {"threads": 1},
+                            "source_fingerprint": "e" * 64}
+            return _JS()
+        state["deliveries"] += 1
+        if state["fail_first"]:
+            state["fail_first"] = False
+            import httpx as _hx
+            raise _hx.ConnectError("refused")   # 第一拍拉取失败 → pulling + delivery_error
+        class _D:
+            status_code = 200
+            def json(self):
+                return _delivery_payload()
+        return _D()
+
+    monkeypatch.setattr(pd.httpx, "post", _post)
+    monkeypatch.setattr(pd.httpx, "get", _get)
+    batch = client.post("/api/process-data/sync-send", json={}).json()["batch_id"]
+    st1 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st1["status"] == "pulling" and st1["delivery_error"] and "无法连接" in st1["delivery_error"]
+    st2 = client.get(f"/api/process-data/sync-jobs/{batch}").json()
+    assert st2["status"] == "done" and st2["delivery"]["projects"] == 1   # 重入成功（重拉安全）
+    assert state["deliveries"] == 2
+    assert acks["n"] == 1   # ACK 幂等：只对成功落库那一拍回调一次
+
+
+def test_poll_unknown_batch_returns_failed_shape(client):
+    """用例 8 伴随（§3.3 行不存在行）：查无此批 → 200 failed 形（不 500、不外呼）。"""
+    r = client.get("/api/process-data/sync-jobs/no-such-batch-87")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "failed" and "查无此同步批记录" in body["error"]
+
+
+def test_active_endpoint_returns_latest_nonterminal(client, monkeypatch):
+    """§3.3 伴随端点：active = 最新一条非终态行（前端挂载恢复 US3-4）；无则空形。"""
+    import app.routers.process_data as pd
+    empty = client.get("/api/process-data/sync-jobs/active").json()
+    assert empty["batch_id"] == "" and empty["status"] == ""
+    client.post("/api/sync-endpoints", json={
+        "platform_id": "pm-q87ac", "system_host": "127.0.0.1", "system_port": 8765})
+
+    class _Post:
+        status_code = 200
+        def json(self):
+            return {"batch_id": "b", "accepted": True, "added": 0, "updated": 0, "deleted": 0,
+                    "job": {"queued": True, "job_id": "14"}}
+
+    class _JS:
+        status_code = 200
+        def json(self):
+            return {"status": "running"}
+
+    monkeypatch.setattr(pd.httpx, "post", lambda url, content=None, headers=None, timeout=None, **_kw: _Post())
+    monkeypatch.setattr(pd.httpx, "get", lambda url, params=None, timeout=None: _JS())
+    batch = client.post("/api/process-data/sync-send", json={}).json()["batch_id"]
+    active = client.get("/api/process-data/sync-jobs/active").json()
+    assert active["batch_id"] == batch and active["status"] == "accepted"

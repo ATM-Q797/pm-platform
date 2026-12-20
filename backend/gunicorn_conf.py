@@ -27,9 +27,10 @@ _default_workers = multiprocessing.cpu_count() * 2 + 1
 workers = int(os.environ.get("WORKERS", str(_default_workers)))
 worker_class = "uvicorn.workers.UvicornWorker"
 
-# 超时：Gantt 图表等复杂接口可能较慢；批 #73 同步即运算——sync-send 端点内部串行
-# 「发包 600s（SYNC_COMPUTE_TIMEOUT，含本机重算）+ 交付拉取 30s + ACK 30s」，worker 超时须覆盖 660s
-timeout = int(os.environ.get("WORKER_TIMEOUT", "720"))
+# 超时（批 #87 异步作业化回落）：受理拆分后 worker 最长请求 = 轮询代理最坏 120s（job-status 10
+# + finalize 拉取 30 + ACK 30 + 落表秒级 ≈75s + 余量，nginx 轮询专窗同源）+30 余量；旧 720s 是
+# 围绕串行运算链抬出的死窗——运算已离链到本机后台作业，链上不存在覆盖运算时长的窗（AC8）
+timeout = int(os.environ.get("WORKER_TIMEOUT", "150"))
 graceful_timeout = 30
 
 # Worker 自动重启（防止内存泄漏）

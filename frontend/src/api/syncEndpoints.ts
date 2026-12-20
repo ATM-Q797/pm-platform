@@ -24,11 +24,14 @@ export interface SyncEndpointKey {
   rotated: boolean
 }
 
-/** 数据同步发包结果：一段回执原样透传（本机 apply_pack 产出） */
-export interface SyncSendResult {
+/** 受理契约（批 #87 §3.4）：sync-send 受理段返回——链上不再有覆盖运算时长的等待窗。
+ *  ok+status=accepted → 前端进入轮询循环（syncJobStatus，3s 间隔）；done/failed 即终态
+ *  （幂等回放 accept_no_job / 旧机快响内联收尾 / 受理超时·拒收即终态形），呈现同一终态。 */
+export interface SyncSendAccepted {
   ok: boolean
   batch_id: string
   endpoint: string
+  status: 'accepted' | 'failed' | 'done' | 'dry_run' | 'pulling'
   dry_run: boolean
   receipt: {
     accepted?: boolean
@@ -39,27 +42,59 @@ export interface SyncSendResult {
     deleted?: number
     warning?: string
     reason?: string
-    /** 批 #73 T1：同步触发运算读数（done/busy/error/skipped）——非 done 时后端不拉交付 */
+    /** 批 #87 起新包受理面不回 compute（受理不运算）——旧机快响/幂等回放形由作业面承载 */
     compute?: { status?: string; reason?: string; reads?: Record<string, unknown> }
     [k: string]: unknown
   }
   error?: string | null
-  /** P4 接入：S4 交付数据落表摘要（sync_send 拉取 delivery 端点后）；
-   *  增量门跳过态（批 #71，用户裁定②「本地无新增则不覆盖重拉」）：skipped=no_new_data + 保留批次号 */
+  /** 受理即终态形携内联收尾摘要（幂等回放/旧机快响）——完成态呈现与现行等价（§3.4） */
   delivery?: {
-    /** 落表计数（跳过态不带这四键——增量门 no_new_data 时后端只回 skipped/reason/kept_batch_id） */
     projects?: number
     project_timelines?: number
     topics?: number
     topic_timelines?: number
-    /** 增量门跳过态：no_new_data；批 #73 未重算态：compute_busy / compute_error / compute_missing */
     skipped?: string
     reason?: string
     kept_batch_id?: string
-    /** 批 #73 T5：本机主数据缺名的项目号（随落表摘要上浮，状态条呈现不静默） */
     name_gaps?: string[]
   } | null
   delivery_error?: string | null
+}
+
+/** 轮询回执形（批 #87 §3.3/§3.4）：GET /sync-jobs/{batch_id} 与 /sync-jobs/active。
+ *  每态带 elapsed 秒数与 batch_id；label = 七态进度标签句（后端直出，前端直接呈现）。 */
+export interface SyncJobStatus {
+  batch_id: string
+  status: 'sending' | 'accepted' | 'pulling' | 'done' | 'failed' | ''
+  phase: '' | 'queued' | 'running'
+  label: string
+  elapsed: number
+  receipt: {
+    added?: number
+    updated?: number
+    deleted?: number
+    warning?: string
+    reason?: string
+    [k: string]: unknown
+  }
+  compute_reads: {
+    reads?: Record<string, unknown>
+    source_fingerprint?: string
+    [k: string]: unknown
+  }
+  delivery?: {
+    projects?: number
+    project_timelines?: number
+    topics?: number
+    topic_timelines?: number
+    skipped?: string
+    reason?: string
+    kept_batch_id?: string
+    name_gaps?: string[]
+  } | null
+  delivery_error?: string | null
+  error?: string | null
+  finalized_at?: string | null
 }
 
 export async function listEndpoints(): Promise<SyncEndpoint[]> {
@@ -111,13 +146,25 @@ export async function testHandshake(id: number): Promise<HandshakeResult> {
   return data
 }
 
-/** 数据同步发包（P4-pre）：组 5 文件包 → 发本机 /api/platform/sync → 一段回执。
- *  批 #73 T1（用户裁定②）：本机收包链现在串联「重建主数据 → 裁定 → 增量重算」，
- *  后端串行链预算 = 发包 600s（SYNC_COMPUTE_TIMEOUT，重算分钟级）+ 交付拉取 30s + ACK 30s = 660s；
- *  本请求超时取 720s（链预算 + 60s slack；反代部署面同步抬窗，nginx proxy_read_timeout 700s /
- *  gunicorn WORKER_TIMEOUT 720，#73 评审 #1/#9），重算期间按钮保持 loading。 */
-export async function syncSend(payload: { endpoint_id?: number; dry_run?: boolean } = {}): Promise<SyncSendResult> {
-  const { data } = await client.post<SyncSendResult>('/process-data/sync-send', payload, { timeout: 720000 })
+/** 数据同步发包·受理段（批 #87）：组 5 文件包 → 发本机受理端点（受理预算 60s）→ 秒级回
+ *  受理契约（accepted + batch_id）或终态（幂等回放/旧机快响/受理失败）。运算在本机后台作业
+ *  执行——本请求不等待运算（链上无覆盖运算时长的窗，AC8）。
+ *  超时窗回落（AC8）：720s → 95s（承载受理 60s + 网络余量；95 > nginx 全局 90s）。 */
+export async function syncSend(payload: { endpoint_id?: number; dry_run?: boolean } = {}): Promise<SyncSendAccepted> {
+  const { data } = await client.post<SyncSendAccepted>('/process-data/sync-send', payload, { timeout: 95000 })
+  return data
+}
+
+/** 作业状态轮询（批 #87）：3s 间隔驱动，单请求超时 110s（< nginx 轮询专窗 120s）。
+ *  每拍经平台后端代理查本机作业状态（system_key 不出后端——US2-2）。 */
+export async function syncJobStatus(batchId: string): Promise<SyncJobStatus> {
+  const { data } = await client.get<SyncJobStatus>(`/process-data/sync-jobs/${batchId}`, { timeout: 110000 })
+  return data
+}
+
+/** 挂载恢复（US3-4）：最新一条非终态作业行（无则空形）——刷新/重进后恢复进度视图。 */
+export async function syncJobActive(): Promise<SyncJobStatus> {
+  const { data } = await client.get<SyncJobStatus>('/process-data/sync-jobs/active', { timeout: 110000 })
   return data
 }
 

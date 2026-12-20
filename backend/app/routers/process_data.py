@@ -39,11 +39,12 @@ from app.models import (
     DeliveryTopicTimeline,
     Project,
     SyncEndpoint,
+    SyncJob,
     TopicMaster,
     User,
 )
 from app.schemas.process_data import DecisionCreate, TopicMasterCreate, TopicMasterOut
-from app.schemas.sync_endpoint import SyncSendRequest, SyncSendResult
+from app.schemas.sync_endpoint import SyncSendAccepted, SyncSendRequest
 from app.services import delivery_current
 from app.services.project_dynamics import (
     archived_project_cards,
@@ -53,15 +54,16 @@ from app.services.project_dynamics import (
     pending_topic_cards,
 )
 from app.services.sync_endpoint_migration import ensure_migrated
+from app.routers import process_data_sync_jobs as _sj   # 作业域（受理分类/轮询代理/finalize，晚绑定共享面）
 
 router = APIRouter(prefix="/api/process-data", tags=["项目过程数据汇聚"])
 
 _FP_READY: set = set()   # source_fingerprint 列已确认的 bind（_ensure_fp_column 幂等记忆）
 
-# 同步触发运算等待窗（批 #73 T1，用户 2026-12-17 裁定②「点击数据同步……要求本地系统执行一次
-# 运算后再上传数据」）：本机收包链现在串联「重建主数据 → 裁定 → 增量重算」，LLM 判定/摘要面
-# 为分钟级——发包 POST 超时由 30s 放宽到本值（前端 sync-send 请求超时再留余量，syncEndpoints.ts）。
-SYNC_COMPUTE_TIMEOUT = 600.0
+# 受理预算（批 #87，AC8 窗口回落：旧 SYNC_COMPUTE_TIMEOUT 600s 是围绕串行运算链抬出来的——
+# 受理拆分后本机在受理内不再运算（运算离链 webapp._JOBS 后台作业），本窗只覆盖「组包+入档+
+# 落账+建作业」秒级工作 ×10 余量；校验链 = 前端 95s > nginx 全局 90s > 本窗 60s（设计档 §4 表））
+SYNC_COMPUTE_TIMEOUT = 60.0
 
 # 协议 §三 包契约表头（列名与列序逐字一致——inbound.HEAD_CONTRACT 同源）
 HEAD_PROJECTS = ["project_no", "category", "name", "owner", "market",
@@ -218,17 +220,20 @@ def create_topic_master(
     return row
 
 
-@router.post("/sync-send", response_model=SyncSendResult)
+@router.post("/sync-send", response_model=SyncSendAccepted)
 def sync_send(
     payload: SyncSendRequest,
     db: Session = Depends(get_db),
     user: User = Depends(require_role("admin")),
 ):
-    """数据同步发包（P4-pre）：组 5 文件包 → multipart 发本机 /api/platform/sync → 一段回执。
+    """数据同步发包·受理段（批 #87 T3/T4 · 设计档 §3.2）：组 5 文件包 → multipart 发本机
+    受理端点（timeout=60.0 受理预算）→ 受理回执分类落 sync_jobs 账本 → 秒级返回受理契约。
+    链上不再有覆盖运算时长的等待窗（AC8）：运算在本机后台作业执行，平台轮询驱动收尾
+    （轮询代理/受理分类/finalize 本体在 process_data_sync_jobs.py——长度处置第二刀外移）。
 
-    选定实例发包（用户口径②）：endpoint_id 缺省取首个启用端点（单实例免选）。
-    dry_run=True 只组包回显清单（不发）——发前预检用。
-    """
+    **失败即终态**（§3.2）：受理超时/HTTP 非 200/非 JSON/accepted=False/连接失败 → sync_job
+    即 failed + 现行文案库——这些形态无后台可等，终态是唯一诚实呈现。
+    dry_run=True 只组包回显清单（不发）——发前预检用（契约不变）。"""
     migrate_err = ensure_migrated(db)  # 旧单行配置直连发包也先迁移（round-1 #3）
     if payload.endpoint_id is not None:
         row = db.get(SyncEndpoint, payload.endpoint_id)
@@ -251,9 +256,8 @@ def sync_send(
     dec_text, n_dec, dec_ids = _decisions_csv_text(db)
     batch_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # 微秒段（round-1 #2）：同秒两发不撞收端幂等回放
     now_iso = datetime.now().isoformat(timespec="seconds")
-    # compute=increment（批 #73 T1，用户裁定②逐字「下发几个包还有运算要求，用最新的清单来匹配」）：
-    # 本机收包链据此在入档 + 裁定后跑一次增量重算（mvp/platform_api.run_sync_compute），
-    # 交付面 = 本次同步的新清单 + 重算结果，不再出自上一次手工运算。
+    # compute=increment（批 #73 T1 契约保留，批 #87 起运算在本机后台作业执行）：本机受理后
+    # 建作业跑增量重算，平台轮询 job-status 至 done 才拉交付——同步得到的数据永远出自本次清单。
     params = json.dumps({"mail_window": {"mode": "increment"}, "request_ts": now_iso,
                          "compute": "increment"}, ensure_ascii=False)
     meta = json.dumps({"batch_id": batch_id,
@@ -267,9 +271,14 @@ def sync_send(
         "元数据.json": ("元数据.json", meta.encode("utf-8")),
     }
     if payload.dry_run:
-        return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, dry_run=True,
-                              receipt={"row_counts": {"project": n_proj, "topic": n_top, "decision": n_dec},
-                                       "bytes": sum(len(d) for _, (_, d) in files.items())})
+        return SyncSendAccepted(ok=True, batch_id=batch_id, endpoint=row.platform_id, status="dry_run",
+                                dry_run=True,
+                                receipt={"row_counts": {"project": n_proj, "topic": n_top, "decision": n_dec},
+                                         "bytes": sum(len(d) for _, (_, d) in files.items())})
+    _sj.cleanup_expired_jobs(db)   # 决策 6：新同步时机会性清理 7 天前终态行（无调度器）
+    job_row = SyncJob(batch_id=batch_id, endpoint_id=row.id, platform_id=row.platform_id, status="sending")
+    db.add(job_row)
+    db.commit()   # 先落账再发包：发包中断（进程崩/网络断）也有 sending 行可观测、可龄限终态
     fields = {"platform_id": row.platform_id, "system_key": row.system_key}
     body, boundary = _build_multipart(fields, files)
     url = "http://%s:%d/api/platform/sync" % (row.system_host, row.system_port)
@@ -278,248 +287,40 @@ def sync_send(
                           headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary},
                           timeout=SYNC_COMPUTE_TIMEOUT)
     except httpx.TimeoutException:
-        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
-                              error="发包超时（%s，%ds 无响应——本机重算未在最后回执，稍后可再点一次）"
-                                    % (url, int(SYNC_COMPUTE_TIMEOUT)))
+        return _sj.fail_now(db, job_row, "发包超时（%s，%ds 无响应——本机受理未在窗内回执，请重发一次「数据同步」（增量幂等，安全））"
+                                        % (url, int(SYNC_COMPUTE_TIMEOUT)))
     except httpx.HTTPError as exc:
-        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
-                              error="无法连接 %s：%s" % (url, exc.__class__.__name__))
+        return _sj.fail_now(db, job_row, "无法连接 %s：%s" % (url, exc.__class__.__name__))
     except Exception as exc:  # noqa: BLE001 —— 契约闭合：任何异常回可读原因
-        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
-                              error="发包异常：%s: %s" % (exc.__class__.__name__, exc))
+        return _sj.fail_now(db, job_row, "发包异常：%s: %s" % (exc.__class__.__name__, exc))
     try:
         receipt = resp.json()
     except ValueError:
-        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
-                              error="收包端返回非 JSON（HTTP %d）" % resp.status_code)
+        return _sj.fail_now(db, job_row, "收包端返回非 JSON（HTTP %d）" % resp.status_code)
     if resp.status_code != 200 or not isinstance(receipt, dict):
-        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id,
-                              error="收包端 HTTP %d：%s" % (resp.status_code, str(receipt)[:200]))
-    # 业务拒收必须对外呈失败（round-1 #1，业务门 R8）：收端拒包回执是 200+accepted=False 形
-    # （E1004 版本倒退 / E2001 表头漂移 / E2003 缺件…）——严格形「is not True」与收端惯例同尺
-    # （mvp/run.py「if _r.get("accepted") is not True:」），缺 accepted 的回执也按失败呈（round-2 #2）
+        return _sj.fail_now(db, job_row, "收包端 HTTP %d：%s" % (resp.status_code, str(receipt)[:200]))
+    # 业务拒收必须对外呈失败（round-1 #1，业务门 R8）：严格形「is not True」与收端惯例同尺。
+    # 受理失败（E1001 身份/E2001 表头/E2003 缺件/E1004 版本倒退…）无后台可等 → failed 终态。
     if receipt.get("accepted") is not True:
-        return SyncSendResult(ok=False, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
-                              error="收包端拒收（%s）：%s" % (receipt.get("code") or "code 未回显", receipt.get("reason") or "契约闸未过"))
-    # 决策回推已随本包下发：账本 pending → pushed（pushed_batch_id=本批）——先落盘，避免下面落表
-    # 失败 rollback 时一并回退掉下发留痕
+        return _sj.fail_now(db, job_row,
+                            "收包端拒收（%s）：%s" % (receipt.get("code") or "code 未回显",
+                                                     receipt.get("reason") or "契约闸未过"),
+                            receipt=receipt)
+    # 决策回推已随本包下发：账本 pending → pushed（pushed_batch_id=本批）——先落盘，避免下面
+    # 落账失败 rollback 时一并回退掉下发留痕（现行语义平移）。
     if dec_ids:
         for d in db.scalars(select(AggregationDecision).where(AggregationDecision.id.in_(dec_ids))):
             d.push_status = "pushed"
             d.pushed_batch_id = batch_id
         db.commit()
-    # 同步触发运算闸（批 #73 T1，用户裁定②）：本机回执 compute 非 done = 本次交付数据未刷新——
-    # 不拉交付。拉了就是把上一次运算的旧结果当本次结果呈现（正是用户指出的错误形态）；
-    # 失败面显式呈现（delivery.skipped + 可读原因），不折成「同步完成且已刷新」（业务门 R8）。
-    cm = receipt.get("compute") if isinstance(receipt.get("compute"), dict) else None
-    cm_status = str((cm or {}).get("status") or "")
-    if cm_status != "done":
-        _why = {
-            "busy": "本机后台作业进行中（开始运算/导入/重置未结束），本次同步未触发重算",
-            "error": "本机重算失败：%s" % ((cm or {}).get("reason") or "原因未回显"),
-            "skipped": "本机按旧口径处理（请求未声明 compute），未触发重算",
-        }.get(cm_status, "本机未回显 compute 读数（本机版本过旧，未实现同步触发运算）")
-        return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
-                              delivery={"skipped": "compute_" + (cm_status or "missing"),
-                                        "reason": _why + "——本次不拉交付（旧结果不冒充新结果）；处理完成后请再点一次「数据同步」"})
-    # 增量门（用户 2026-12-16 ②「本地端无新增则不覆盖重拉」）：回执源指纹与最近落表指纹相同
-    # → 不拉不覆盖，平台既有交付数据（含已提取摘要）不被本机降级重算污染；
-    # 指纹随源输入变化（新邮件/挂接/决策执行），摘要重算不改指纹。
-    fp = str(receipt.get("source_fingerprint") or "")
-    latest = _latest_delivery_batch(db)
-    if fp and latest is not None and (latest.source_fingerprint or "") == fp:
-        return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
-                              delivery={"skipped": "no_new_data",
-                                        "reason": "本地无新增（源指纹未变）——不覆盖重拉，保留既有交付数据",
-                                        "kept_batch_id": latest.batch_id})
-    # S4 交付端点（P4 接入）：回执 accepted 后按 batch_id 拉 §9.8 两层 JSON 落 delivery_* 表。
-    # 拉取/落表失败不改写 ok——一段回执已 accepted；失败以 delivery_error 呈现（可重拉）。
-    delivery_summary = None
-    delivery_error = None
-    payload_d, err_d = _fetch_delivery(row, batch_id)
-    if err_d:
-        delivery_error = err_d
-    else:
-        try:
-            delivery_summary = _store_delivery(db, batch_id, payload_d, source_fingerprint=fp)
-            # S4-ack（批 #72 §5.1 / 协议档 §十）：落库 commit 成功后回调本机交付确认——
-            # 本机据此推进交付水位（delivery:last_batch + 逐 item 指纹）；
-            # 无 ACK = 本机水位不推进，下次交付退化为全量包（合并幂等，安全侧）。
-            # 回调失败不掀翻本次交付（已落库，delivery_error 呈现即可重拉）。
-            try:
-                # S4-ack 请求体 = JSON {"platform_id","system_key","batch_id"}（协议档 §十；
-                # 本机 handle_delivery_ack 按 JSON 解析 + E1001 身份闸）
-                ack_resp = httpx.post(
-                    "http://%s:%d/api/platform/delivery-ack" % (row.system_host, row.system_port),
-                    json={"platform_id": row.platform_id, "system_key": row.system_key,
-                          "batch_id": batch_id},
-                    timeout=30.0)
-                ack_obj = ack_resp.json() if getattr(ack_resp, "status_code", 0) == 200 else {}
-                if ack_obj.get("ok") is not True:
-                    # ACK 未确认 ≠ 本次交付失败：数据已落库；本机水位不推进 → 下次交付退化为
-                    # 全量包（合并幂等，安全侧，协议档 §十失败语义）。不写 delivery_error
-                    # （那会让操作员把安全侧退化误读成数据事故），仅打印留排查痕。
-                    print("[delivery-ack] 未确认（%s）：本机水位未推进，下次交付将退化为全量包" % str(ack_obj)[:200], flush=True)
-            except Exception as ack_exc:  # noqa: BLE001 —— ACK 失败不回滚已落库数据
-                # 异常同「未确认」分支：安全侧退化（水位不推进→下次全量包），非交付失败，不写 delivery_error
-                print("[delivery-ack] 回调失败（%s: %s）：本机水位未推进，下次交付将退化为全量包"
-                      % (ack_exc.__class__.__name__, ack_exc), flush=True)
-        except Exception as exc:  # noqa: BLE001 —— 契约闭合：落表异常回可读原因，不掀翻 ok
-            db.rollback()
-            delivery_error = "交付数据落表失败：%s: %s" % (exc.__class__.__name__, exc)
-    return SyncSendResult(ok=True, batch_id=batch_id, endpoint=row.platform_id, receipt=receipt,
-                          delivery=delivery_summary, delivery_error=delivery_error)
-
-
-def _backfill_pack(db: Session) -> dict:
-    """平台「当前真值」→ 回填包（批 #74 B1，评审 round-1 #1/#7 修正）。
-
-    否决日整行剔除（含 message_ids）：合并行 decision 键即账本覆盖结果（#72 §5.2），
-    reject 日不进包——回填的语义是「本机恢复平台**当前判定面**」；被平台否决的内容若随包回灌，
-    物化会把已否决挂接重新插成 platform_confirmed，而重置后本机 decision_log 已空、再无归因面
-    可撤（R8 业务门回退 + 同 #68③「否决内容不上屏」延伸到数据回传面）。topic「同日全新邮件
-    重置 pending」语义已在 overlay 消化——decision=None 的新待审日正常入包。skipped_rejected
-    计数随回执上浮不静默。
-    来源口径（评审 round-1 #7）：包 = 跨批合并全量，source_batch 只是最新落账批号，另携
-    batch_count 供两面如实呈现「账本 N 批合并」。
-    覆盖面边界（评审 round-1 #4，需求档 §3）：退出未复活项与「已完成不推送」项不在合并可见面，
-    同样不在包内（交付面既有裁定，非回填新增行为）。
-    只带本机物化所需字段——快照无邮件正文，回填恢复的是判定与摘要，不是邮件本体
-    （边界见批档 §1 用户确认）。名称/状态取 #73 T6 权威口径（_card_name_status）。"""
-    latest = _latest_delivery_batch(db)
-    n_batches = db.scalar(select(func.count()).select_from(DeliveryBatch)) or 0
-    skipped = 0
-
-    def _kept_days(rows):
-        nonlocal skipped
-        out = []
-        for t in rows:
-            if t.get("decision") == "reject":
-                skipped += 1
-                continue
-            out.append({"timeline_day": t["timeline_day"],
-                        "timeline_summary": t.get("timeline_summary") or "",
-                        "key_owner": t.get("key_owner") or "",
-                        "mail_subject": t.get("mail_subject") or "",
-                        "message_ids": t.get("message_ids") or []})
-        return out
-
-    mp = delivery_current.merged_projects(db)
-    codes = [c["project"].project_no for c in mp]
-    pmap = {p.code: p for p in db.scalars(select(Project).where(Project.code.in_(codes)))} if codes else {}
-    projects = []
-    for card in mp:
-        r = card["project"]
-        nm, st = _card_name_status(card, pmap.get(r.project_no))
-        projects.append({"project_no": r.project_no, "project_name": nm,
-                         "platform_status": st, "timelines": _kept_days(card["timelines"])})
-    topics = []
-    for card in delivery_current.merged_topics(db):
-        r = card["topic"]
-        topics.append({"topic_code": r.topic_code, "topic_name": r.topic_name,
-                       "confirm_status": r.confirm_status, "timelines": _kept_days(card["timelines"])})
-    return {"source_batch": latest.batch_id if latest else "",
-            "batch_count": n_batches,
-            "skipped_rejected": skipped,
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "projects": projects, "topics": topics}
-
-
-@router.post("/backfill-send")
-def backfill_send(
-    payload: SyncSendRequest,
-    db: Session = Depends(get_db),
-    user: User = Depends(require_role("admin")),
-):
-    """数据回填下发（批 #74 B1，用户 2026-12-17 指令「在对接配置页对接id所对应的行都增加一个数据回填
-    按钮，点击即下发平台端数据到本地端」）：取平台当前真值包 → POST 本机 /api/platform/backfill →
-    本机落独立暂存 data/backfill/pack.json（不即时改写判定面）。方向与 S4 交付相反（平台→本机）。
-    不触发本机运算（与 sync-send 的 compute 不同），故 60s 短超时。
-    dry_run=True 组包 + 平台两道拒发门同判预检后回计数（本机接收面终门按 apply-可物化尺另判，
-    预检通过不保证放行，#77 R1 #5）、零 POST（round-5 #2：兑现 SyncSendRequest.dry_run，
-    不读该键会让「预览」造成真下发覆盖本机暂存——空壳门同损害面的新入口）。
-    response_model 有意不设（round-5 #9，同 #73 sync_endpoint 零扩面裁定）：receipt 透传本机
-    原文，建模反扩契约面；契约前端单源 syncEndpoints.ts BackfillSendResult。"""
-    migrate_err = ensure_migrated(db)  # round-5 #3（同 sync_send round-1 #3 先例）：旧单行配置直连也先迁移
-    if payload.endpoint_id is not None:
-        row = db.get(SyncEndpoint, payload.endpoint_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"指定端点不存在：{payload.endpoint_id}")
-    else:
-        row = db.scalar(select(SyncEndpoint).where(SyncEndpoint.enabled.is_(True)).order_by(SyncEndpoint.id))
-        if row is None:
-            # round-5 #3（同 sync_send 形）：全停用 ≠ 没建过标识；迁移受阻病根上浮顶替文案
-            any_endpoint = db.scalar(select(SyncEndpoint.id).limit(1))
-            detail = ("全部对接实例已停用——到「对接配置」启用其一" if any_endpoint is not None
-                      else "无可用对接实例——先到「对接配置」建标识（选定实例回填）")
-            if migrate_err:
-                detail = migrate_err  # 病根上浮（round-3 #2 先例）：迁移受阻 ≠ 没建过标识
-            raise HTTPException(status_code=400, detail=detail)
-    if not row.enabled:
-        raise HTTPException(status_code=400, detail=f"端点已停用：{row.platform_id}")
-    pack = _backfill_pack(db)
-    if not pack["projects"] and not pack["topics"]:
-        return {"ok": False, "endpoint": row.platform_id,
-                "error": "平台暂无交付数据可回填——先做一次「数据同步」把本机数据拉进平台账本"}
-    # 空判内容尺（评审 round-3 #1/#2）：日行须 message_ids 或摘要**有内容**才计数——
-    # 行形判定放得过内容空壳（round-2 #3 同一损害面还剩入口：照发会覆盖本机有效暂存）；
-    # 归因两形分开（#1 + round-4 #9 校准）：skipped>0 = 点名否决数（N 个日行被否决、剔除后
-    # 无有内容可回填日行，混合形不虚报「全部」）；skipped==0 = 账本无可回填日行——不把
-    # 操作员推向「撤销一个从未存在的否决」（R8 门理由点名被冒犯的输入）。本机接收面终门按
-    # apply 可物化尺把关（#77 E2，round-12 #2），此侧内容尺是较宽的先门。
-    def _bf_day_ok(t):
-        return any(str(m).strip() for m in (t.get("message_ids") or [])) \
-            or bool((t.get("timeline_summary") or "").strip())
-    _n_days = (sum(1 for p in pack["projects"] for t in p["timelines"] if _bf_day_ok(t))
-               + sum(1 for c in pack["topics"] for t in c["timelines"] if _bf_day_ok(t)))
-    if _n_days == 0:
-        if pack["skipped_rejected"] > 0:
-            # 措辞不虚报「全部已被否决」（评审 round-4 #9：混合形 = N 日否决 + 余日内容全空，
-            # 皆致零有内容日行）：点名否决数（满足 #1 让操作员知因）又不排除空内容日行
-            _err74 = ("平台账本 %d 个日行被否决、剔除后无有内容可回填日行——拒绝下发"
-                      "（防空壳包覆盖本机有效暂存）" % pack["skipped_rejected"])
-        else:
-            _err74 = ("平台账本无可回填日行（卡无日行或日行内容全空）——先做一次「数据同步」"
-                      "把本机数据拉进平台账本再回填；拒绝下发防空壳包覆盖本机有效暂存")
-        return {"ok": False, "endpoint": row.platform_id, "error": _err74}
-    if payload.dry_run:
-        # round-5 #2：预检 = 真实判定——上面两道拒发支对 dry_run 同样生效；此处已过门 →
-        # 直接回包计数，不 POST、不碰本机暂存
-        return {"ok": True, "endpoint": row.platform_id, "dry_run": True,
-                "pack": {"projects": len(pack["projects"]), "topics": len(pack["topics"]),
-                         "source_batch": pack["source_batch"], "batch_count": pack["batch_count"],
-                         "skipped_rejected": pack["skipped_rejected"]}}
-    url = "http://%s:%d/api/platform/backfill" % (row.system_host, row.system_port)
-    body = {"platform_id": row.platform_id, "system_key": row.system_key, **pack}
-    try:
-        resp = httpx.post(url, json=body, timeout=60.0)
-    except httpx.TimeoutException:
-        return {"ok": False, "endpoint": row.platform_id, "error": "回填下发超时（%s，60s 无响应）" % url}
-    except httpx.HTTPError as exc:
-        return {"ok": False, "endpoint": row.platform_id,
-                "error": "无法连接 %s：%s" % (url, exc.__class__.__name__)}
-    except Exception as exc:  # noqa: BLE001 —— 契约闭合：异常回可读原因
-        return {"ok": False, "endpoint": row.platform_id,
-                "error": "回填下发异常：%s: %s" % (exc.__class__.__name__, exc)}
-    try:
-        rec = resp.json()
-    except ValueError:
-        return {"ok": False, "endpoint": row.platform_id,
-                "error": "本机回填端点返回非 JSON（HTTP %d）" % resp.status_code}
-    if resp.status_code != 200 or not isinstance(rec, dict):
-        return {"ok": False, "endpoint": row.platform_id,
-                "error": "本机回填端点 HTTP %d：%s" % (resp.status_code, str(rec)[:200])}
-    # 业务门（#74，同 sync_send R8 口径）：本机拒收回执 200+accepted=False 对外呈失败，不绿灯
-    if rec.get("accepted") is not True:
-        return {"ok": False, "endpoint": row.platform_id, "receipt": rec,
-                "error": "本机拒收（%s）：%s" % (rec.get("code") or "code 未回显",
-                                          rec.get("reason") or "回填暂存未落盘")}
-    return {"ok": True, "endpoint": row.platform_id,
-            "pack": {"projects": len(pack["projects"]), "topics": len(pack["topics"]),
-                     "source_batch": pack["source_batch"],
-                     "batch_count": pack["batch_count"],
-                     "skipped_rejected": pack["skipped_rejected"]},
-            "receipt": rec}
+    # 受理回执分类落账（§2.4 矩阵）：新包 accepted → 轮询；幂等回放 → done+skipped；
+    # 旧机快响 → 内联收尾；60s 掐断形 → done + skipped 可读降级。
+    _sj.accept_local_receipt(db, job_row, receipt)
+    out_row = db.scalar(select(SyncJob).where(SyncJob.batch_id == batch_id))
+    if out_row.status in ("done", "failed", "pulling"):
+        return _sj.sync_send_terminal(out_row)
+    return SyncSendAccepted(ok=True, batch_id=batch_id, endpoint=row.platform_id,
+                            status="accepted", receipt=receipt)
 
 
 def _fetch_delivery(row: SyncEndpoint, batch_id: str):

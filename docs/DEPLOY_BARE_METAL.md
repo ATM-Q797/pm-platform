@@ -180,10 +180,21 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        # 批 #73 同步即运算：sync-send 含本机重算（后端链最坏 660s），读/写窗均须 ≥700s（评审 #10 补齐 send 向）
-        proxy_read_timeout 700s;
-        proxy_send_timeout 700s;
+        # 批 #87 异步作业化回落：全局窗只覆盖受理 60s + 常规 API；轮询代理走下方专 location
+        # （120s）。旧 ≥700s 是围绕串行运算链抬出的死窗，回落（AC8；设计档《同步链异步作业化》§4 表）
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
         client_max_body_size 20m;
+    }
+    # 同步作业轮询专窗（批 #87 §3.3/§4）：job-status 10 + finalize 拉取 30 + ACK 30
+    # + 落表秒级 ≈75s + 余量 → 120s；120 < 150（gunicorn）✓；前端轮询单请求 110 < 120 ✓
+    location /api/process-data/sync-jobs/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
     }
 }
 EOF

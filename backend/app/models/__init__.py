@@ -27,6 +27,7 @@ from app.models.delivery import (
     DeliveryTopicTimeline,
 )
 from app.models.aggregation_decision import AggregationDecision
+from app.models.sync_job import SyncJob
 
 __all__ = [
     "Resource",
@@ -58,4 +59,5 @@ __all__ = [
     "DeliveryTopic",
     "DeliveryTopicTimeline",
     "AggregationDecision",
+    "SyncJob",
 ]
